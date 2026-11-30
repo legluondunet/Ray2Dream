@@ -13,6 +13,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
       - uses: actions/upload-artifact@v4
         with:
           name: Ray2DreamCHDProbe-${{ matrix.os }}
