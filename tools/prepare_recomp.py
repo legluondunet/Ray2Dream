@@ -47,7 +47,8 @@ size = 0x{size:X}
 dest = 0x{dest:08X}
 entries = [0x{dest:08X}]
 '''
-    return result + "\n[functions]\npointers = true\nsweep = true\nextra = []\n"
+    seed = "0x0C01D532" if region == "USA" else ""
+    return result + f"\n[functions]\npointers = true\nsweep = true\nextra = [{seed}]\n"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

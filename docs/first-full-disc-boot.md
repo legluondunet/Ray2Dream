@@ -1,0 +1,7 @@
+# First full-disc boot — USA V1.003
+
+The user's Linux headless test reached the requested 20.000 guest seconds (1198 SPG frames) in 7.15 host seconds. It reported zero traps, zero unmapped accesses, 4466 GD-ROM sectors read, 375 completed PVR renders, and 1174 controller polls. The ARM7 sound processor ran, but the mixer recorded zero key-ons and silent samples. The PVR texture FIFO counter was zero, which does not rule out direct VRAM texture writes. These counters do not validate displayed graphics, audio or gameplay.
+
+The only reported missing call target was 0x0C01D532 (7400 occurrences). The USA preparation configuration now explicitly seeds it. Recompilation increased discovery from 4964 to 5023 functions and 344103 to 345567 instructions; 27 instructions were still not lowered. The Linux native binary linked successfully and its registry contains the newly seeded entry. A real-disc rerun is still needed to verify that the fallback count is reduced and the execution remains correct. EUR and JAP have not been tested with the seed; their configurations are unchanged.
+
+The next private test compares native and development interpreter runs with RTC seed 1, each for 20 guest seconds, recording write hashes and a PVR display-list/VRAM snapshot at or after frame 900. Hash differences are diagnostic, not proof of a bug by themselves. No raw game captures or proprietary binaries are uploaded to GitHub.
