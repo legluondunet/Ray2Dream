@@ -1,5 +1,13 @@
 name: Build CHD probe
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/build.yml'
+  pull_request:
+  workflow_dispatch:
 jobs:
   build:
     strategy:

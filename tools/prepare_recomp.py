@@ -69,7 +69,10 @@ def main():
     game = "ray2dream_" + region.lower()
     target = ROOT / "recomp" / "local" / game
     if target.exists():
-        parser.error(f"Target already exists: {target}; remove manually if replacing")
+        if (target / "BOOT.BIN").read_bytes() == boot and (target / f"{game}.toml").read_text(encoding="utf-8") == config(region, disc):
+            print(f"Reusing {game}")
+            return
+        parser.error(f"Target already exists with different inputs: {target}; remove manually if replacing")
     target.mkdir(parents=True)
     try:
         (target / "BOOT.BIN").write_bytes(boot)

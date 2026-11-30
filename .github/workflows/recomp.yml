@@ -29,15 +29,26 @@ jobs:
         run: cmake --build recomp/build --config Release --parallel 2
       - name: Upstream tests
         run: ctest --test-dir recomp/build -C Release --output-on-failure
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Build CHD probe
+        run: cmake -S . -B probe-build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build probe-build --config Release --target Ray2DreamCHDProbe --parallel 2
       - name: Package clean source and translator
         shell: bash
         run: |
-          mkdir -p package
-          cp -R recomp/vendor/dream-recomp package/dream-recomp
-          find package/dream-recomp -name .git -prune -exec rm -rf {} +
-          cp recomp/CMakeLists.txt package/
-          cp tools/prepare_recomp.py package/
-          cp docs/recompilation.md package/
+          mkdir -p package/recomp/vendor package/tools package/docs
+          cp -R recomp/vendor/dream-recomp package/recomp/vendor/dream-recomp
+          find package/recomp/vendor/dream-recomp -name .git -prune -exec rm -rf {} +
+          cp recomp/CMakeLists.txt package/recomp/
+          cp tools/prepare_recomp.py tools/build_and_boot.py package/tools/
+          cp docs/recompilation.md docs/local-test.md package/docs/
+          cp LICENSE LICENSE-EXCEPTION.txt package/
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp probe-build/Release/Ray2DreamCHDProbe.exe package/
+          else
+            cp probe-build/Ray2DreamCHDProbe package/
+          fi
           if [ "${{ runner.os }}" = Windows ]; then
             cp recomp/build/vendor/dream-recomp/translator/Release/dream-translate.exe package/
           else
