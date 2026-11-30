@@ -1,0 +1,38 @@
+name: Linux Vulkan development SDK
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/vulkan-sdk.yml'
+permissions:
+  contents: read
+jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build glslc libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxkbcommon-dev libwayland-dev libasound2-dev libpulse-dev
+      - name: Build SDL3
+        run: |
+          git clone --depth 1 --branch release-3.2.28 https://github.com/libsdl-org/SDL.git SDL
+          cmake -S SDL -B sdl-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build sdl-build --parallel 2
+          DESTDIR="$PWD/sdk" cmake --install sdl-build
+      - name: Package headers and shader compiler
+        run: |
+          mkdir -p sdk/usr/include sdk/usr/lib/x86_64-linux-gnu sdk/usr/bin
+          cp -a /usr/include/vulkan sdk/usr/include/
+          if [ -d /usr/include/vk_video ]; then cp -a /usr/include/vk_video sdk/usr/include/; fi
+          cp -L /usr/lib/x86_64-linux-gnu/libvulkan.so sdk/usr/lib/x86_64-linux-gnu/libvulkan.so
+          cp /usr/bin/glslc sdk/usr/bin/
+          ldd /usr/bin/glslc
+          if [ -f /usr/lib/x86_64-linux-gnu/libshaderc.so.1 ]; then cp -L /usr/lib/x86_64-linux-gnu/libshaderc.so.1 sdk/usr/lib/x86_64-linux-gnu/; fi
+          cp SDL/LICENSE.txt sdk/SDL-LICENSE.txt
+          tar -czf linux-vulkan-sdk.tar.gz -C sdk .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-vulkan-sdk
+          path: linux-vulkan-sdk.tar.gz
+          retention-days: 7
