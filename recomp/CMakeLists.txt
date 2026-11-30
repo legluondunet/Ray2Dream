@@ -12,6 +12,7 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/pat
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/patches/aica_word_write.py" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dream-recomp" COMMAND_ERROR_IS_FATAL ANY)
 option(RAY2DREAM_MULTI_REGION "Build one game executable for all known editions" OFF)
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/patches/region_patch.py" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dream-recomp" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/patches/direct_boot_patch.py" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dream-recomp" COMMAND_ERROR_IS_FATAL ANY)
 add_subdirectory(vendor/dream-recomp)
 foreach(region eur usa jap)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/local/ray2dream_${region}/CMakeLists.txt")
