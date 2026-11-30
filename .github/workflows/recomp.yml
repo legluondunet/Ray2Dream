@@ -1,0 +1,52 @@
+name: Recompilation toolchain
+on:
+  push:
+    paths:
+      - 'recomp/**'
+      - 'tools/**'
+      - '.github/workflows/recomp.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  toolchain:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned upstream
+        shell: bash
+        run: |
+          git clone https://github.com/phobos665/dream-recomp.git recomp/vendor/dream-recomp
+          git -C recomp/vendor/dream-recomp checkout aff4dcc2b44ef0f6a76767768804d7a3efa8a025
+          git -C recomp/vendor/dream-recomp submodule update --init --recursive
+      - name: Configure headless development runtime
+        run: cmake -S recomp -B recomp/build -DDREAM_DEV_INTERPRETER=ON -DDREAM_RENDERER=OFF -DDREAM_BUILD_TESTS=ON -DDREAM_WERROR=OFF -DCMAKE_BUILD_TYPE=Release
+      - name: Compile
+        run: cmake --build recomp/build --config Release --parallel 2
+      - name: Upstream tests
+        run: ctest --test-dir recomp/build -C Release --output-on-failure
+      - name: Package clean source and translator
+        shell: bash
+        run: |
+          mkdir -p package
+          cp -R recomp/vendor/dream-recomp package/dream-recomp
+          find package/dream-recomp -name .git -prune -exec rm -rf {} +
+          cp recomp/CMakeLists.txt package/
+          cp tools/prepare_recomp.py package/
+          cp docs/recompilation.md package/
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp recomp/build/vendor/dream-recomp/translator/Release/dream-translate.exe package/
+          else
+            cp recomp/build/vendor/dream-recomp/translator/dream-translate package/
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ray2dream-toolchain-${{ matrix.os }}
+          path: package/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7

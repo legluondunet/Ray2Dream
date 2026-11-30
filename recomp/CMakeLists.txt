@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(Ray2DreamExperimental LANGUAGES C CXX)
+include(CTest)
 set(DREAM_DEV_INTERPRETER ON CACHE BOOL "Development fallback")
 set(DREAM_BUILD_TESTS OFF CACHE BOOL "Upstream unit tests")
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dream-recomp/CMakeLists.txt")
