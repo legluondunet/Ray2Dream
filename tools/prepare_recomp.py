@@ -24,10 +24,11 @@ def config(region, disc):
     product, _, _, shift = ED[region]
     game = "ray2dream_" + region.lower()
     title = "RAYMAN THE GREAT ESCAPE" if region == "JAP" else "RAYMAN 2 THE GREAT ESCAPE"
+    locale = {"EUR": "Europe", "USA": "USA", "JAP": "Japan"}[region]
     result = f'''[game]
 id = "{game}"
 title = "{title}"
-region = "{region}"
+region = "{locale}"
 product = "{product}"
 
 [disc]
@@ -47,7 +48,7 @@ size = 0x{size:X}
 dest = 0x{dest:08X}
 entries = [0x{dest:08X}]
 '''
-    seed = "0x0C01D532, 0x0C038D20" if region == "USA" else ""
+    seed = "0x0C01D532, 0x0C038D20" if region in ("USA", "EUR") else ""
     return result + f"\n[functions]\npointers = true\nsweep = true\nextra = [{seed}]\n"
 
 def main():
