@@ -1,0 +1,1 @@
+As a special exception, the copyright holders of the original Ray2Dream CHD Probe code grant permission to link this program with OpenSSL and distribute the resulting executable under GPL version 2, provided that all other GPL requirements are met. This exception does not change the license of any third-party code.

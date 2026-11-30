@@ -1,0 +1,10 @@
+build/
+*.chd
+*.gdi
+*.cdi
+*.bin
+*.BIN
+*.iso
+*.state
+*.vmu
+*.log

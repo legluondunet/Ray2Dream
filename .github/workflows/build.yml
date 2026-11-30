@@ -1,0 +1,22 @@
+name: Build CHD probe
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release --parallel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ray2DreamCHDProbe-${{ matrix.os }}
+          path: |
+            build/Ray2DreamCHDProbe
+            build/Release/Ray2DreamCHDProbe.exe
+          if-no-files-found: error
