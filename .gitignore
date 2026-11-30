@@ -8,3 +8,8 @@ build/
 *.state
 *.vmu
 *.log
+
+/recomp/local/
+/recomp/vendor/
+/recomp/build/
+__pycache__/
