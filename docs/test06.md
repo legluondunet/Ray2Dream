@@ -1,0 +1,7 @@
+# Test 05 visual confirmation and test 06
+
+The 12 screenshots supplied by the tester show the golden Rayman 2 logo on a violet background, a landscape with water and cliffs, pirate ship interior scenes, and Rayman and Globox in the prison introduction. Native Vulkan rendering of textured 3D scenes and cinematic animation is confirmed. No playable level or interactive main menu is established by these still images. Dark surfaces, black regions and the logo background need comparison with original Dreamcast output before classifying them as defects. The images are not stored in Git.
+
+Test 06 uses the exact same Linux executable as test 05 (SHA-256 4807fc9ee0a34004f43f7f7c42e4599369fd9c2a8f9e94293d73146743d9900b). Changes are in the private test launch script: remove scripted inputs, increase limit to 180 guest seconds, add a persistent VMU at saves/USA.vmu, retain controller bindings and periodic screenshot collection, and allow early exit with Escape. The user can try to reach the first playable level. VMU correctness, user input, sound fidelity, and graphics fidelity are not yet established. No change to native translation or renderer in this test. Shell syntax and missing-CHD error path were checked; actual game run requires the tester's disc.
+
+Preserve the test 05 baseline. Do not enable framebuffer writeback by default without evidence; upstream treats it as an experimental option and warns that it can overwrite texture data. Compare suspect visuals to the original before altering rendering.
