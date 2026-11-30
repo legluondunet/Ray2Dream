@@ -41,6 +41,7 @@ jobs:
           cp -R recomp/vendor/dream-recomp package/recomp/vendor/dream-recomp
           find package/recomp/vendor/dream-recomp -name .git -prune -exec rm -rf {} +
           cp recomp/CMakeLists.txt package/recomp/
+          cp -R recomp/patches package/recomp/
           cp tools/prepare_recomp.py tools/build_and_boot.py package/tools/
           cp docs/recompilation.md docs/local-test.md package/docs/
           cp LICENSE LICENSE-EXCEPTION.txt package/
