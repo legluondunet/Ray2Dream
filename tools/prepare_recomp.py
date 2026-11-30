@@ -48,7 +48,7 @@ size = 0x{size:X}
 dest = 0x{dest:08X}
 entries = [0x{dest:08X}]
 '''
-    seed = "0x0C01D532, 0x0C038D20" if region in ("USA", "EUR") else ""
+    seed = "0x0C01D532, 0x0C038D20, 0x0C0E618E, 0x0C0E6198, 0x0C0E6260, 0x0C0E6272, 0x0C0E6276, 0x0C0E6292" if region in ("USA", "EUR") else ""
     return result + f"\n[functions]\npointers = true\nsweep = true\nextra = [{seed}]\n"
 
 def main():
