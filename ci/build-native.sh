@@ -9,7 +9,9 @@ if [[ ! -f native/CMakeLists.txt || ! -f native/launcher/main.cpp ]]; then
   exit 2
 fi
 # Check the tracked sources, before configuring or archiving anything.
-python - <<'PY'
+python_cmd=python3
+[[ "$target" != windows ]] || python_cmd=python
+"$python_cmd" - <<'PY'
 import subprocess
 from pathlib import PurePosixPath
 files=subprocess.check_output(['git','ls-files','-z','--','native/']).decode('utf-8').split('\0')
