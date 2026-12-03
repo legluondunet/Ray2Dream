@@ -1,0 +1,97 @@
+name: Import Ray2Dream source ZIP
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: ray2dream-source-import
+  cancel-in-progress: false
+jobs:
+  import:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Retrieve and verify the source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin refs/heads/source-import:refs/remotes/origin/source-import
+          git show origin/source-import:Ray2Dream-public-source.zip > "$RUNNER_TEMP/Ray2Dream-public-source.zip"
+          printf '%s  %s\n' '65f811d1b77187449c2bf68ecd9506ea6ffb324f5c8a36b9e1d89da7a2e4311c' "$RUNNER_TEMP/Ray2Dream-public-source.zip" | sha256sum --check
+      - name: Validate and extract only the public sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, stat, zipfile, shutil
+          from pathlib import Path, PurePosixPath
+
+          archive = Path(os.environ["RUNNER_TEMP"]) / "Ray2Dream-public-source.zip"
+          stage = Path(os.environ["RUNNER_TEMP"]) / "ray2dream-verified-import"
+          stage.mkdir(exist_ok=False)
+          forbidden = {".chd", ".iso", ".gdi", ".cdi", ".bin", ".rom", ".vmu", ".r2state",
+                       ".exe", ".dll", ".so", ".o", ".a", ".elf", ".spv", ".zip", ".gz"}
+          with zipfile.ZipFile(archive) as z:
+              members = z.infolist()
+              files = [i for i in members if not i.is_dir()]
+              if len(files) != 595 or sum(i.file_size for i in files) != 9011875:
+                  raise SystemExit("Unexpected file count or unpacked size")
+              seen = set()
+              for i in members:
+                  p = PurePosixPath(i.filename)
+                  mode = i.external_attr >> 16
+                  if (p.is_absolute() or not p.parts or p.parts[0] != "native"
+                      or any(x in (".", "..", ".git") for x in p.parts)
+                      or "\\" in i.filename or ":" in i.filename
+                      or p.as_posix().casefold() in seen
+                      or stat.S_IFMT(mode) not in (0, stat.S_IFDIR if i.is_dir() else stat.S_IFREG)):
+                      raise SystemExit(f"Unsafe archive member: {i.filename}")
+                  seen.add(p.as_posix().casefold())
+                  if i.is_dir():
+                      continue
+                  if p.suffix.lower() in forbidden or any(x.lower() == "gen" or x.lower().startswith("build-") for x in p.parts[:-1]):
+                      raise SystemExit(f"Forbidden binary or generated file: {i.filename}")
+                  data = z.read(i)
+                  if b"\x00" in data:
+                      raise SystemExit(f"Unexpected binary data: {i.filename}")
+                  dest = stage.joinpath(*p.parts)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(data)
+                  dest.chmod(0o755 if mode & 0o111 else 0o644)
+          for required in ("CMakeLists.txt", "LICENSE", "launcher/main.cpp", "vendor/dream-recomp/CMakeLists.txt", "build-local.py"):
+              if not (stage / "native" / required).is_file():
+                  raise SystemExit(f"Missing required file: {required}")
+          dest = Path("native")
+          if dest.exists():
+              import subprocess
+              if not dest.is_dir() or subprocess.run(["diff", "-qr", str(stage / "native"), str(dest)]).returncode != 0:
+                  raise SystemExit("native/ already exists with different content; refusing to overwrite newer work.")
+              print("Identical sources already present.")
+          else:
+              shutil.copytree(stage / "native", dest)
+          print("Verified 595 public source files.")
+          PY
+      - name: Commit only native sources to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f -- native/
+          if git diff --cached --quiet; then
+            echo "Sources already imported."
+          else
+            git diff --cached --stat
+            git commit -m "Import Ray2Dream native GPL sources (Test 56)"
+            git push origin HEAD:refs/heads/main
+          fi
+      - name: Launch public Windows and Linux builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run native-build.yml --repo "${{ github.repository }}" --ref main
