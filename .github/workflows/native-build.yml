@@ -1,20 +1,13 @@
-name: Build Ray2Dream Windows and Linux
+name: Ray2Dream public Windows and Linux
 on:
   workflow_dispatch:
-    inputs:
-      source_sha256:
-        description: SHA256 of the private Ray2Dream source tar.gz (Test 56 default)
-        required: true
-        default: '516e6260e2df9a698e6566fb5467ca4c6770a56fefbcfc16e71004b61d704df0'
-      platform:
-        description: Target platform
-        type: choice
-        options: [both, windows, linux]
-        default: both
+  push:
+    paths:
+      - 'native/**'
 permissions:
   contents: read
 concurrency:
-  group: ray2dream-native-build
+  group: ray2dream-public-build-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:
@@ -27,78 +20,39 @@ jobs:
           - platform: windows
             os: windows-2022
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
-      - name: Check prerequisites
-        id: selected
-        shell: bash
-        env:
-          REQUESTED: ${{ inputs.platform }}
-          TARGET: ${{ matrix.platform }}
-          SOURCE_URL: ${{ secrets.RAY2DREAM_SOURCE_URL }}
-          BOOT_URL: ${{ secrets.RAY2DREAM_BOOT_URL }}
-          ARCHIVE_PASSWORD: ${{ secrets.RAY2DREAM_ARTIFACT_PASSWORD }}
-        run: |
-          set -eu
-          if [[ "$REQUESTED" != both && "$REQUESTED" != "$TARGET" ]]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "enabled=true" >> "$GITHUB_OUTPUT"
-          if [[ "$SOURCE_URL" != https://* || "$BOOT_URL" != https://* || ${#ARCHIVE_PASSWORD} -lt 24 ]]; then
-            echo "::error::Configure HTTPS source and original BOOT.BIN URLs and a strong artifact password (at least 24 characters) in Actions secrets."
-            exit 1
-          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Linux toolchain
-        if: steps.selected.outputs.enabled == 'true' && runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ python3 pkg-config libvulkan-dev glslc git gnupg libasound2-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev libudev-dev
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ python3
       - name: Windows UCRT64 toolchain
-        if: steps.selected.outputs.enabled == 'true' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: true
           install: >-
-            git curl gnupg tar gzip
+            git tar coreutils
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-vulkan-headers
-            mingw-w64-ucrt-x86_64-vulkan-loader
-            mingw-w64-ucrt-x86_64-shaderc
-      - name: Checkout build scripts
-        if: steps.selected.outputs.enabled == 'true'
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Build Linux package
-        if: steps.selected.outputs.enabled == 'true' && runner.os == 'Linux'
+      - name: Build public Linux launcher
+        if: runner.os == 'Linux'
         shell: bash
-        env:
-          SOURCE_URL: ${{ secrets.RAY2DREAM_SOURCE_URL }}
-          BOOT_URL: ${{ secrets.RAY2DREAM_BOOT_URL }}
-          SOURCE_SHA: ${{ inputs.source_sha256 }}
-          ARCHIVE_PASSWORD: ${{ secrets.RAY2DREAM_ARTIFACT_PASSWORD }}
         run: bash ci/build-native.sh linux
-      - name: Build Windows package
-        if: steps.selected.outputs.enabled == 'true' && runner.os == 'Windows'
+      - name: Build public Windows launcher
+        if: runner.os == 'Windows'
         shell: msys2 {0}
-        env:
-          SOURCE_URL: ${{ secrets.RAY2DREAM_SOURCE_URL }}
-          BOOT_URL: ${{ secrets.RAY2DREAM_BOOT_URL }}
-          SOURCE_SHA: ${{ inputs.source_sha256 }}
-          ARCHIVE_PASSWORD: ${{ secrets.RAY2DREAM_ARTIFACT_PASSWORD }}
         run: bash ci/build-native.sh windows
-      - name: Upload protected package
-        if: steps.selected.outputs.enabled == 'true'
+      - name: Upload public package
         uses: actions/upload-artifact@v4
         with:
           name: Ray2Dream-${{ matrix.platform }}-x86_64
-          path: out/Ray2Dream-${{ matrix.platform }}-x86_64.tar.gz.gpg
+          path: out/Ray2Dream-${{ matrix.platform }}-x86_64/
           if-no-files-found: error
           retention-days: 3
-          compression-level: 0
+          compression-level: 6
