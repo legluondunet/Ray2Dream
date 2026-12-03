@@ -1,0 +1,45 @@
+--- a/render/shaders/present.vert
++++ b/render/shaders/present.vert
+@@ -1,7 +1,7 @@
+ #version 450
+-// One triangle large enough to cover the screen, so presenting a finished frame needs no vertex
+-// buffer at all. The texture coordinates come from the unscaled position, so shrinking the
+-// triangle letterboxes the image instead of stretching it.
++// Two triangles form an exactly bounded quad, with no vertex buffer. A scaled oversized
++// full-screen triangle would extend outside the intended letterbox area and clamp the edge
++// texels into the bars. Keep every UV within [0,1] before aspect-ratio scaling.
+ //
+ // The block is declared whole in both stages because Vulkan gives the two one shared push-constant
+ // range; the fragment stage reads the two fields this one ignores.
+@@ -15,7 +15,10 @@
+ layout(location = 0) out vec2 v_uv;
+ 
+ void main() {
+-    v_uv = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
++    const vec2 corners[6] = vec2[6](
++        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
++        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));
++    v_uv = corners[gl_VertexIndex];
+     const vec2 pos = v_uv * 2.0 - 1.0;
+     gl_Position = vec4(pos * push.scale + push.offset, 0.0, 1.0);
+ }
+--- a/render/src/vk/present.cpp
++++ b/render/src/vk/present.cpp
+@@ -116,7 +116,7 @@
+     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+     stages[1].module = fs_;
+ 
+-    // No vertex buffer: the triangle's corners come from gl_VertexIndex.
++    // No vertex buffer: the quad's corners come from gl_VertexIndex.
+     VkPipelineVertexInputStateCreateInfo vi{};
+     vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+     VkPipelineInputAssemblyStateCreateInfo ia{};
+@@ -369,7 +369,7 @@
+     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set_, 0, nullptr);
+     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                        sizeof push, &push);
+-    vkCmdDraw(cmd, 3, 1, 0, 0);
++    vkCmdDraw(cmd, 6, 1, 0, 0);
+     return true;
+ }
+ 

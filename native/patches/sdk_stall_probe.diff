@@ -1,0 +1,87 @@
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -2093,7 +2093,55 @@
+                          static_cast<unsigned long long>(value), sys.ctx.pc, sys.ctx.pr);
+         };
+     }
++    // Diagnostic only: a guest can get stuck with valid memory accesses and no new PVR renders.
++    // Record bounded evidence at a mask change and once per render-stall episode. No IRQ or timing changes.
++    const bool trace_sdk_stall = std::getenv("RAY2DREAM_TRACE_SDK_STALL") != nullptr;
++    auto sdk_snapshot = [&](const char* reason) {
++        std::fprintf(stderr, "Ray2Dream SDK probe: %s frame=%llu cycles=%llu renders=%llu done=%llu swaps=%llu pc=%08x pr=%08x SR=%08x nesting=%u\n",
++                     reason, static_cast<unsigned long long>(sys.spg.frames()),
++                     static_cast<unsigned long long>(sys.ctx.cycles), static_cast<unsigned long long>(pvr.renders),
++                     static_cast<unsigned long long>(pvr.renders_done), static_cast<unsigned long long>(pvr.frame_swaps),
++                     sys.ctx.pc, sys.ctx.pr, dream::sh4::read_sr(sys.ctx), sys.nesting);
++        std::fprintf(stderr,"  Holly IST=%08x/%08x/%08x IML2=%08x/%08x/%08x IML4=%08x/%08x/%08x IML6=%08x/%08x/%08x\n",
++                     sys.holly.istnrm,sys.holly.istext,sys.holly.isterr,sys.holly.iml2nrm,sys.holly.iml2ext,sys.holly.iml2err,
++                     sys.holly.iml4nrm,sys.holly.iml4ext,sys.holly.iml4err,sys.holly.iml6nrm,sys.holly.iml6ext,sys.holly.iml6err);
++        std::fprintf(stderr,"  SPC=%08x SSR=%08x VBR=%08x GBR=%08x FPSCR=%08x\n",sys.ctx.spc,sys.ctx.ssr,sys.ctx.vbr,sys.ctx.gbr,sys.ctx.fpscr);
++        for (unsigned i=0;i<16;i+=4)
++            std::fprintf(stderr,"  r%-2u %08x r%-2u %08x r%-2u %08x r%-2u %08x\n",i,sys.ctx.r[i],i+1,sys.ctx.r[i+1],i+2,sys.ctx.r[i+2],i+3,sys.ctx.r[i+3]);
++        const auto sp=sys.ctx.r[15];
++        if ((sp & 0x1c000000u)==0x0c000000u) {
++            const auto offset=sp & (dream::mem::DcMemory::kRamSize-1);
++            for (unsigned i=0;i<256 && offset+i<=dream::mem::DcMemory::kRamSize-4;i+=4) {
++                std::uint32_t word;
++                std::memcpy(&word,sys.memory.ram()+offset+i,sizeof(word));
++                std::fprintf(stderr,"  SDK stack %08x: %08x\n",sp+i,word);
++            }
++        }
++        // These are raw RAM observations, not device reads. Western SDK state from earlier traces.
++        if (cfg.product=="17707N" || cfg.product=="17707D") {
++            for (std::uint32_t a=0x0c2ed860u;a<0x0c2ed8a0u;a+=4) {
++                std::uint32_t word;
++                std::memcpy(&word,sys.memory.ram()+(a & (dream::mem::DcMemory::kRamSize-1)),sizeof(word));
++                std::fprintf(stderr,"  SDK state %08x: %08x\n",a,word);
++            }
++        }
++        print_guest_backtrace();
++        std::fflush(stderr);
++    };
++    std::uint64_t sdk_seen_frame=~0ull, sdk_last_render_frame=0, sdk_last_render_count=0;
++    bool sdk_stall_reported=false;
+     tick = sys.sched.add("watchdog", [&](std::uint64_t now, std::uint64_t) {
++        if (trace_sdk_stall && sys.spg.frames()!=sdk_seen_frame) {
++            sdk_seen_frame=sys.spg.frames();
++            if (pvr.renders!=sdk_last_render_count) {
++                sdk_last_render_count=pvr.renders;
++                sdk_last_render_frame=sdk_seen_frame;
++                sdk_stall_reported=false;
++            } else if (!sdk_stall_reported && pvr.renders>100 && sdk_seen_frame-sdk_last_render_frame>=120 && sys.holly.iml6nrm==0) {
++                sdk_stall_reported=true;
++                sdk_snapshot("no new render for >=120 frames with level 6 mask zero");
++            }
++        }
+         if (hash_file && sys.spg.frames() != hashed_frame) {
+             hashed_frame = sys.spg.frames();
+             std::fprintf(hash_file, "%llu %llu %016llx %llu\n",
+@@ -2181,7 +2229,9 @@
+ #endif
+     // DREAM_WATCH_WRITE=addr[:len]: log every guest store into that range with the last call
+     // site, PR and r15 (development aid).
+-    if (const char* wv = std::getenv("DREAM_WATCH_WRITE")) {
++    const char* wv = std::getenv("DREAM_WATCH_WRITE");
++    if (wv || trace_sdk_stall) {
++        if (wv) {
+         const std::uint32_t lo =
+             static_cast<std::uint32_t>(std::strtoul(wv, nullptr, 0)) & 0x1FFFFFFFu;
+         const char* colon = std::strchr(wv, ':');
+@@ -2189,6 +2239,7 @@
+             colon ? static_cast<std::uint32_t>(std::strtoul(colon + 1, nullptr, 0)) : 4u;
+         sys.memory.watch_lo = lo;
+         sys.memory.watch_hi = lo + len;
++        }
+         sys.memory.on_watch_write = [&](std::uint32_t a, std::uint32_t v, unsigned size) {
+             const auto phys=a&0x1fffffffu;
+             if(phys>=0x005f6910u && phys<=0x005f6938u) {
+@@ -2198,7 +2249,8 @@
+                 if(seen[idx]&&last[idx]==v)return;
+                 if (phys==0x005f6930u && seen[idx] && last[idx]!=0 && v==0 && trace_first_fault) {
+                     std::fprintf(stderr,"Ray2Dream IRQ level 6 mask disabled: previous=%08x frame=%llu SR=%08x\n",last[idx],static_cast<unsigned long long>(sys.spg.frames()),dream::sh4::read_sr(sys.ctx));
+-                    print_guest_backtrace();
++                    if (trace_sdk_stall) sdk_snapshot("level 6 normal mask cleared (before MMIO write)");
++                    else print_guest_backtrace();
+                 }
+                 seen[idx]=true;last[idx]=v;
+             }

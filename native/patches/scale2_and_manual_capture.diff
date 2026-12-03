@@ -1,0 +1,84 @@
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -160,9 +160,19 @@
+             error = window.error();
+             return false;
+         }
+-        bool oit=std::getenv("RAY2DREAM_PIXEL_SORT") && scale==1 && window.context().caps().fragment_stores_and_atomics && window.context().caps().geometry_shader;
++        const bool wants_oit = std::getenv("RAY2DREAM_PIXEL_SORT") != nullptr;
++        bool oit=wants_oit && scale<=2 && window.context().caps().fragment_stores_and_atomics && window.context().caps().geometry_shader;
++        // Never silently switch the experimental 2x test to strip sorting.
++        if (wants_oit && scale==2 && !oit) {
++            error = "2x pixel sorting requires fragment stores/atomics and geometry shaders";
++            return false;
++        }
+         if (oit && (!offscreen.create(window.context(),w,h,true) || !renderer.create(window.context(),offscreen.render_pass(),true,offscreen.extent()))) {
+-            std::fprintf(stderr,"Ray2Dream: per-pixel sort unavailable: %s %s; legacy fallback\n",offscreen.error().c_str(),renderer.error().c_str());
++            std::fprintf(stderr,"Ray2Dream: per-pixel sort unavailable: %s %s%s\n",offscreen.error().c_str(),renderer.error().c_str(),scale==2?"":"; legacy fallback");
++            if (scale==2) {
++                error = "2x pixel sorting allocation failed: " + offscreen.error() + " " + renderer.error();
++                return false;
++            }
+             renderer.destroy();offscreen.destroy();oit=false;
+         }
+         if (!oit && !offscreen.create(window.context(), w, h)) {
+@@ -254,6 +264,10 @@
+         if (std::getenv("RAY2DREAM_PERIODIC_RENDER_CAPTURES") && capture_at &&
+             render_captures < 8 && frame_number >= capture_at + 600ull * render_captures)
+             capture_render(frame_number);
++        if (manual_render_pending) {
++            manual_render_pending = false;
++            capture_render(frame_number, true);
++        }
+         write_back();
+     }
+ 
+@@ -484,8 +498,10 @@
+         }
+         if (window.pressed(dream::render::vk::Control::Screenshot))
+             screenshot();
+-        if (window.pressed(dream::render::vk::Control::Capture))
++        if (window.pressed(dream::render::vk::Control::Capture)) {
+             capture();
++            if (manual_render_captures < 8) manual_render_pending = true;
++        }
+         // A diagnostic run can request repeated captures without changing normal --screenshot-at.
+         if (screenshot_at && (presented == screenshot_at ||
+             (std::getenv("RAY2DREAM_PERIODIC_SCREENSHOTS") && presented % screenshot_at == 0)))
+@@ -743,9 +759,10 @@
+     // numbers that say where the run had got to. A report that comes with one of these can be
+     // rendered again offline with dream_render_view; a report without one is a description of a
+     // picture nobody else can see.
+-    void capture_render(std::uint64_t frame_number) {
++    void capture_render(std::uint64_t frame_number, bool manual=false) {
+         char stem[64];
+-        std::snprintf(stem,sizeof stem,"render-capture-%03u",render_captures++);
++        if (manual) std::snprintf(stem,sizeof stem,"manual-render-capture-%03u",manual_render_captures++);
++        else std::snprintf(stem,sizeof stem,"render-capture-%03u",render_captures++);
+         const std::string base(stem);
+         auto write=[&](const std::string& suffix,const void* bytes,std::size_t count) {
+             if(FILE* f=std::fopen((base+suffix).c_str(),"wb")) {
+@@ -863,6 +880,8 @@
+     std::uint64_t transition_end = 0, transition_next = 0;
+     std::vector<std::uint32_t> last_stream;
+     unsigned screenshots = 0, captures = 0, render_captures = 0;
++    unsigned manual_render_captures = 0;
++    bool manual_render_pending = false;
+     // The on-screen counter. Two numbers, because they answer different questions: how smooth it
+     // looks (frames actually presented per second of wall clock) and whether it is keeping up
+     // (guest time elapsed per second of wall clock, where 1.00x is the console's own pace).
+--- a/render/src/vk/renderer.cpp
++++ b/render/src/vk/renderer.cpp
+@@ -251,9 +251,10 @@
+ }
+ 
+ bool Renderer::create_oit(VkExtent2D extent) {
+-    // 16 RGBA8 fragments per pixel, 16 bytes each. The 640x480 experiment uses 75 MiB.
++    // 16 fragments of 16 bytes each: 75 MiB at 1x, 300 MiB at 2x.
++    // Bound the experimental allocation and retain the device-specific range check.
+     VkDeviceSize pixels=VkDeviceSize(extent.width)*extent.height;
+-    if(!pixels || pixels>640u*480u) return false;
++    if(!pixels || extent.width>1280u || extent.height>960u || pixels>1280u*960u) return false;
+     VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(ctx_->physical_device(),&props);
+     if(pixels*256>props.limits.maxStorageBufferRange) return false;
+     if(!oit_counts_.ensure(*ctx_,(pixels+1)*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||

@@ -1,0 +1,77 @@
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -1717,6 +1717,7 @@
+     // --window: the renderer, the offscreen target and the window, hung off the same two hooks the
+     // headless run uses. Both hooks may already be taken (--dump-ta captures renders, the scripted
+     // presses run at vblank), so each is chained rather than replaced.
++    double render_wall_s=0, present_wall_s=0, pace_wall_s=0;
+     std::unique_ptr<Live> live;
+     if (window_mode) {
+         live = std::make_unique<Live>(sys.memory, pvr);
+@@ -1740,10 +1741,12 @@
+         live->load_bindings();
+         std::printf("F1 (or a pad's select button) opens the controller bindings\n");
+         auto previous_render = std::move(pvr.on_render);
+-        pvr.on_render = [&live, &sys, previous_render](const std::vector<std::uint32_t>& stream) {
++        pvr.on_render = [&live, &sys, &render_wall_s, previous_render](const std::vector<std::uint32_t>& stream) {
+             if (previous_render)
+                 previous_render(stream);
++            const auto render_start=std::chrono::steady_clock::now();
+             live->render(stream,sys.spg.frames());
++            render_wall_s+=std::chrono::duration<double>(std::chrono::steady_clock::now()-render_start).count();
+         };
+         // Real time, so the title runs at the speed it was written for. The guest clock is the
+         // reference: sleep only while ahead of it, never speed anything up to catch up, because a
+@@ -1756,8 +1759,10 @@
+         sys.spg.on_vblank_out = [&, previous_vblank, started] {
+             if (previous_vblank)
+                 previous_vblank();
+-            if (!live->present(sys.spg.frames(), sys.ctx.cycles))
+-                throw StopRun{"the window was closed"};
++            const auto present_start=std::chrono::steady_clock::now();
++            const bool keep_open=live->present(sys.spg.frames(), sys.ctx.cycles);
++            present_wall_s+=std::chrono::duration<double>(std::chrono::steady_clock::now()-present_start).count();
++            if (!keep_open) throw StopRun{"the window was closed"};
+             // The binding screen stops the guest rather than drawing over a running one: nobody
+             // rebinds a control mid-corner, and a control being captured cannot also be played.
+             // The window keeps presenting, so the screen still draws and still answers the player.
+@@ -1784,8 +1789,10 @@
+                 started + paused_for +
+                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(guest);
+             const auto now = std::chrono::steady_clock::now();
+-            if (target > now && target - now < std::chrono::seconds(1))
++            if (target > now && target - now < std::chrono::seconds(1)) {
+                 std::this_thread::sleep_for(target - now);
++                pace_wall_s+=std::chrono::duration<double>(std::chrono::steady_clock::now()-now).count();
++            }
+         };
+     }
+ #endif
+@@ -2165,6 +2172,7 @@
+     }
+ #ifdef DREAM_WITH_RENDERER
+     if (live) {
++        std::printf("Ray2Dream timing: host=%.3fs render=%.3fs present=%.3fs pacing=%.3fs remaining=%.3fs\n",host_s,render_wall_s,present_wall_s,pace_wall_s,host_s-render_wall_s-present_wall_s-pace_wall_s);
+         std::printf(
+             "window: %llu frames drawn (%llu with a background plane), %llu presented (%llu "
+             "decoded from video memory), %llu written back; textures %u decoded, %u failed, %u "
+--- a/vendor/dream-recomp/cmake/DreamAddGame.cmake
++++ b/vendor/dream-recomp/cmake/DreamAddGame.cmake
+@@ -119,7 +119,7 @@
+       target_compile_definitions(${id}_objects PRIVATE register_functions=register_west_functions)
+     endif()
+     if(NOT MSVC)
+-      set_source_files_properties(${_units} PROPERTIES COMPILE_OPTIONS "-O0")
++      set_source_files_properties(${_units} PROPERTIES COMPILE_OPTIONS "-O1")
+     endif()
+     return()
+   endif()
+@@ -142,7 +142,7 @@
+   if(NOT MSVC)
+     # Tens of megabytes of generated C++: keep the optimiser modest so the edit-build-run loop
+     # stays short.
+-    set_source_files_properties(${_units} PROPERTIES COMPILE_OPTIONS "-O0")
++    set_source_files_properties(${_units} PROPERTIES COMPILE_OPTIONS "-O1")
+   endif()
+ 
+   if(ARG_BOOT_TEST AND DREAM_DEV_INTERPRETER AND EXISTS ${_dir}/../${id}.chd)

@@ -1,0 +1,18 @@
+# Local original game and generated code: NEVER commit.
+*.chd
+*.CHD
+*.iso
+*.ISO
+*.vmu
+*.r2state
+BOOT.BIN
+1ST_READ.BIN
+IP.BIN
+/build*/
+/state/
+/saves/
+/savestates/
+/gen/
+**/gen/
+__pycache__/
+*.log

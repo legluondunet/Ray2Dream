@@ -1,0 +1,7 @@
+# Licensing and distribution boundaries
+
+Ray2Dream-specific source and the modified dream-recomp engine are intended for distribution under GPL-2.0-only (see LICENSE and original file headers). The vendored engine's original GPLv2 license is retained. The SH-4 FSCA coefficient table has an upstream Flycast GPLv2 attribution in its source header. Other upstream notices remain in place.
+
+Bundled dependencies include libchdr (BSD-style 3-clause license), toml++ and doctest (MIT), zstd (dual BSD/GPLv2; GPLv2 option used here), miniz (license notices in the amalgamated source), LZMA SDK (public domain dedication), and dr_flac (MIT-0 or public domain). SDL3 and Vulkan are system development/runtime dependencies, not bundled in the public launcher artifact. See each component's original headers and license files. This is a preliminary inventory, not a complete provenance or legal audit of the modified upstream tree.
+
+The archive contains build source, configuration, and scripts only. Original CHDs, original executable data, generated game translation, locally compiled game, diagnostic captures and saves are excluded. The upstream binary test fixtures have also been omitted; regenerate those fixtures with their original tools before enabling the full upstream tests. The default build disables those tests. The no-game CI builds and checks the public launcher, extractor and translator independently.

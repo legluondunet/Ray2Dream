@@ -1,0 +1,135 @@
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -145,7 +145,10 @@
+ // direction: its framebuffer emulation is off unless a title needs it.
+ struct Live {
+     Live(dream::mem::DcMemory& memory, const dream::pvr::Core& pvr) : memory_(memory), pvr_(pvr) {}
+-    ~Live() { if (window.context().device()) vkDeviceWaitIdle(window.context().device()); }
++    ~Live() {
++        if (window.context().device()) vkDeviceWaitIdle(window.context().device());
++        if (transition_trace) std::fclose(transition_trace);
++    }
+ 
+     // `scale` multiplies the resolution the geometry is drawn at. The frame is resampled back to
+     // the guest's own framebuffer on the way into video memory, so a higher setting sharpens the
+@@ -172,6 +175,12 @@
+         }
+         renderer.set_memory(memory_.vram(), dream::mem::DcMemory::kVramSize,
+                             pvr_.reg_block() + 0x1000 / 4, palette_format());
++        if (std::getenv("RAY2DREAM_TRACE_TRANSITIONS")) {
++            transition_trace = std::fopen("transition-trace.txt", "w");
++            if (transition_trace)
++                std::fprintf(transition_trace, "# R: guest frame, render serial, raw W_SOF1 R_SOF1 W_CTRL R_CTRL LINESTRIDE X_CLIP Y_CLIP PARAM_BASE, texture TCW:TSP pairs\n# V: guest frame, render serial, scanout address, latest target address, renderer source, display enabled\n# B: burst id, guest frame\n");
++            else std::fprintf(stderr, "Ray2Dream: cannot open transition trace\n");
++        }
+         std::printf("window: %s, drawing at %ux%u\n", window.context().caps().device_name.c_str(),
+                     w, h);
+         return true;
+@@ -207,12 +216,55 @@
+             return;
+         }
+         ++rendered;
++        if (transition_trace) trace_render(frame, frame_number);
+         // Synchronized diagnostic: the just-rendered pixels, current registers and
+         // texture source memory are captured before optional framebuffer writeback.
+         if (std::getenv("RAY2DREAM_PERIODIC_RENDER_CAPTURES") && capture_at &&
+             render_captures < 8 && frame_number >= capture_at + 600ull * render_captures)
+             capture_render(frame_number);
+         write_back();
++    }
++
++    // Raw register values and unique texture descriptors are kept, rather than assuming
++    // framebuffer and texture address spaces use the same byte layout. Diagnostics only.
++    void trace_render(const dream::render::Frame& frame, std::uint64_t number) {
++        std::vector<std::uint64_t> textures;
++        for (const auto& list : frame.lists)
++            for (const auto& poly : list) {
++                if (!(poly.pcw & 8u)) continue;
++                textures.push_back((std::uint64_t(poly.tcw) << 32) | poly.tsp);
++                if (poly.tcw1 != 0xffffffffu && poly.tsp1 != 0xffffffffu)
++                    textures.push_back((std::uint64_t(poly.tcw1) << 32) | poly.tsp1);
++            }
++        std::sort(textures.begin(), textures.end());
++        textures.erase(std::unique(textures.begin(), textures.end()), textures.end());
++        std::fprintf(transition_trace, "R %llu %llu %08x %08x %08x %08x %08x %08x %08x %08x",
++                     static_cast<unsigned long long>(number), static_cast<unsigned long long>(rendered),
++                     pvr_.reg(0x060), pvr_.reg(0x050), pvr_.reg(0x048), pvr_.reg(0x044),
++                     pvr_.reg(0x04c), pvr_.reg(0x068), pvr_.reg(0x06c), pvr_.reg(0x020));
++        for (auto key : textures)
++            std::fprintf(transition_trace, " %08x:%08x", unsigned(key >> 32), unsigned(key));
++        std::fputc('\n', transition_trace);
++    }
++
++    void transition_burst() {
++        if (!transition_trace) return;
++        if (window.pressed(dream::render::vk::Control::Capture) && transition_bursts < 3) {
++            ++transition_bursts;
++            transition_end = guest_frame + 180;
++            transition_next = guest_frame;
++            std::fprintf(transition_trace, "B %u %llu\n", transition_bursts,
++                         static_cast<unsigned long long>(guest_frame));
++            std::printf("Ray2Dream transition burst %u started at guest frame %llu\n",
++                        transition_bursts, static_cast<unsigned long long>(guest_frame));
++        }
++        if (guest_frame < transition_end && guest_frame >= transition_next) {
++            char name[96];
++            std::snprintf(name, sizeof name, "transition-%u-%06llu.ppm", transition_bursts,
++                          static_cast<unsigned long long>(guest_frame));
++            screenshot_to(name);
++            transition_next = guest_frame + 4;
++        }
+     }
+ 
+     // True for a buffer the renderer has drawn into at some point. A title alternates between two
+@@ -293,6 +345,12 @@
+             shown = fb;
+             have_frame = true;
+             ++decoded_frames;
++        }
++        if (transition_trace) {
++            std::fprintf(transition_trace, "V %llu %llu %08x %08x %d %d\n",
++                static_cast<unsigned long long>(frame), static_cast<unsigned long long>(rendered),
++                fb.address, target_address, int(from_renderer), int(described && fb.enabled));
++            if (frame % 60 == 0) std::fflush(transition_trace);
+         }
+         if (!have_frame)
+             return true;  // nothing displayable yet: the window keeps its cleared background
+@@ -384,6 +442,7 @@
+             screenshot();
+         if (capture_at && presented == capture_at)
+             capture();
++        transition_burst();
+         return true;
+     }
+ 
+@@ -617,13 +676,15 @@
+         std::fprintf(f, "P6\n%u %u\n255\n", shown.width, shown.height);
+         const std::uint32_t* src = from_renderer ? offscreen.pixels() : pixels.data();
+         const std::size_t n = static_cast<std::size_t>(shown.width) * shown.height;
++        std::vector<unsigned char> rgb(n * 3);
+         for (std::size_t i = 0; i < n; ++i) {
+             const std::uint32_t p = src[i];
+-            const unsigned char rgb[3] = {static_cast<unsigned char>(p),
+-                                          static_cast<unsigned char>(p >> 8),
+-                                          static_cast<unsigned char>(p >> 16)};
+-            std::fwrite(rgb, 1, 3, f);
+-        }
++            rgb[i*3] = static_cast<unsigned char>(p);
++            rgb[i*3+1] = static_cast<unsigned char>(p >> 8);
++            rgb[i*3+2] = static_cast<unsigned char>(p >> 16);
++        }
++        if (std::fwrite(rgb.data(), 1, rgb.size(), f) != rgb.size())
++            std::fprintf(stderr, "short screenshot write: %s\n", name.c_str());
+         std::fclose(f);
+     }
+ 
+@@ -741,6 +802,9 @@
+     double poll_wall=0, upload_wall=0;
+     std::uint32_t target_address = 0;
+     std::uint64_t guest_frame = 0;
++    FILE* transition_trace = nullptr;
++    unsigned transition_bursts = 0;
++    std::uint64_t transition_end = 0, transition_next = 0;
+     std::vector<std::uint32_t> last_stream;
+     unsigned screenshots = 0, captures = 0, render_captures = 0;
+     // The on-screen counter. Two numbers, because they answer different questions: how smooth it

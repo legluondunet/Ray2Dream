@@ -1,0 +1,143 @@
+--- a/runtime/src/pvr/core.cpp
++++ b/runtime/src/pvr/core.cpp
+@@ -178,21 +178,56 @@
+     regs_[kRevision >> 2] = 0x00000011u;
+     regs_[kSoftReset >> 2] = 0x00000007u;
+     ta.reset();
++    ta_contexts_.clear();
++    active_ta_base_ = 0;
++    active_ta_valid_ = false;
+     fifo_fill_ = 0;
+     seen_ta_data_ = false;
+ }
+ 
++// ISP rendering and TA writes can address separate parameter buffers.
++static std::uint32_t parameter_address(std::uint32_t value) { return value & 0x007fffe0u; }
++void Core::select_ta_context(std::uint32_t base) {
++    if (std::getenv("RAY2DREAM_LEGACY_TA_CONTEXT")) return;
++    base = parameter_address(base);
++    if (active_ta_valid_ && base == active_ta_base_) return;
++    if (active_ta_valid_) {
++        auto& old = ta_contexts_[active_ta_base_];
++        old.stream = std::move(ta.stream);
++        old.lists = ta.lists;
++    }
++    ta.reset();
++    if (auto it = ta_contexts_.find(base); it != ta_contexts_.end()) {
++        ta.stream = std::move(it->second.stream);
++        ta.lists = it->second.lists;
++        ta_contexts_.erase(it);
++    }
++    active_ta_base_ = base;
++    active_ta_valid_ = true;
++}
+ void Core::start_render() {
+     ++renders;
++    const auto requested = parameter_address(reg(kParamBase));
++    const auto* stream = &ta.stream;
++    const auto* lists = &ta.lists;
++    static const TaContext empty;
++    bool missing = false;
++    if (!std::getenv("RAY2DREAM_LEGACY_TA_CONTEXT") && active_ta_valid_ && requested != active_ta_base_) {
++        auto it = ta_contexts_.find(requested);
++        missing = it == ta_contexts_.end();
++        const auto& ctx = missing ? empty : it->second;
++        stream = &ctx.stream;
++        lists = &ctx.lists;
++    }
++    const auto& l = *lists;
+     if (std::getenv("RAY2DREAM_TRACE_TA")) {
+-        std::fprintf(stderr,"TA render=%llu param=%08x isp=%08x ol=%08x words=%zu lists=%u/%u/%u/%u/%u ends=%u/%u/%u/%u/%u\n",
+-            static_cast<unsigned long long>(renders),reg(kParamBase),reg(kTaIspBase),reg(kTaOlBase),ta.stream.size(),
+-            ta.lists[0].polygons,ta.lists[1].modvols,ta.lists[2].polygons,ta.lists[3].modvols,ta.lists[4].polygons,
+-            ta.lists[0].ends,ta.lists[1].ends,ta.lists[2].ends,ta.lists[3].ends,ta.lists[4].ends);
+-    }
+-    if (on_render)
+-        on_render(ta.stream);
+-    const std::uint64_t cycles = render_base_cycles + render_cycles_per_word * ta.stream.size();
++        std::fprintf(stderr,"TA render=%llu param=%08x isp=%08x ol=%08x active=%08x source=%s words=%zu lists=%u/%u/%u/%u/%u ends=%u/%u/%u/%u/%u\n",
++            static_cast<unsigned long long>(renders),reg(kParamBase),reg(kTaIspBase),reg(kTaOlBase),active_ta_base_,missing?"missing":stream==&ta.stream?"active":"stored",stream->size(),
++            l[0].polygons,l[1].modvols,l[2].polygons,l[3].modvols,l[4].polygons,
++            l[0].ends,l[1].ends,l[2].ends,l[3].ends,l[4].ends);
++    }
++    if (on_render) on_render(*stream);
++    const std::uint64_t cycles = render_base_cycles + render_cycles_per_word * stream->size();
+     sched_.request(render_event_, cycles);
+ }
+ 
+@@ -329,6 +364,7 @@
+         case kTaListInit:
+             if (value >> 31) {
+                 ++list_inits;
++                select_ta_context(reg(kTaIspBase));
+                 if (std::getenv("RAY2DREAM_TRACE_TA"))
+                     std::fprintf(stderr,"TA init=%llu param=%08x isp=%08x ol=%08x discarded=%zu\n",
+                         static_cast<unsigned long long>(list_inits),reg(kParamBase),reg(kTaIspBase),reg(kTaOlBase),ta.stream.size());
+@@ -338,6 +374,7 @@
+             }
+             return;
+         case kTaListCont:
++            select_ta_context(reg(kTaIspBase));
+             if (std::getenv("RAY2DREAM_TRACE_TA"))
+                 std::fprintf(stderr,"TA continue isp=%08x ol=%08x words=%zu\n",reg(kTaIspBase),reg(kTaOlBase),ta.stream.size());
+             if (std::getenv("RAY2DREAM_LEGACY_TA_RESET")) ta.reset();
+--- a/runtime/include/dream/runtime/pvr/core.h
++++ b/runtime/include/dream/runtime/pvr/core.h
+@@ -7,6 +7,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <functional>
++#include <map>
+ #include <vector>
+ 
+ #include "dream/runtime/holly/intc.h"
+@@ -103,6 +104,14 @@
+     std::uint64_t render_base_cycles = 200'000, render_cycles_per_word = 4;
+ 
+ private:
++    struct TaContext {
++        std::vector<std::uint32_t> stream;
++        std::array<ListStats,5> lists{};
++    };
++    std::map<std::uint32_t,TaContext> ta_contexts_;
++    std::uint32_t active_ta_base_ = 0;
++    bool active_ta_valid_ = false;
++    void select_ta_context(std::uint32_t base);
+     void start_render();
+     void fifo_word(std::uint32_t addr, std::uint32_t value);
+     // YUV converter (WP2.3): the guest streams 4:2:0 macroblocks into the converter FIFO and the
+--- a/runtime/tests/test_pvr.cpp
++++ b/runtime/tests/test_pvr.cpp
+@@ -180,3 +180,32 @@
+     r.list_init();
+     CHECK(r.core.ta.stream.empty());
+ }
++
++TEST_CASE("pvr: render selects completed parameter buffer while TA builds another") {
++    Rig r;
++    auto& m=r.sys.memory;
++    auto init=[&](uint32_t addr){ m.write32(0xA05F8128u,addr); r.list_init(); };
++    auto render=[&](uint32_t addr){m.write32(0xA05F8020u,addr);m.write32(0xA05F8014u,0);};
++    std::vector<uint32_t> drawn;
++    r.core.on_render=[&](const auto& words){ drawn=words; };
++    init(0);
++    r.chunk(Rig::pcw(pvr::kPolygonOrModVol,pvr::kOpaque));
++    r.chunk(Rig::pcw(pvr::kVertex,0,0,true));
++    r.chunk(Rig::pcw(pvr::kEndOfList,pvr::kOpaque));
++    r.chunk(Rig::pcw(pvr::kPolygonOrModVol,pvr::kTranslucent));
++    r.chunk(Rig::pcw(pvr::kEndOfList,pvr::kTranslucent));
++    auto first=r.core.ta.stream;
++    init(0x400000);
++    r.chunk(Rig::pcw(pvr::kPolygonOrModVol,pvr::kOpaque,2));
++    auto second=r.core.ta.stream;
++    REQUIRE(first!=second);
++    render(0); CHECK(drawn==first); CHECK(r.core.ta.stream==second);
++    render(0x400000); CHECK(drawn==second);
++    render(0x200000); CHECK(drawn.empty());
++    m.write32(0xA05F8008u,1);
++    render(0); CHECK(drawn==first);
++    init(0); CHECK(r.core.ta.stream.empty());
++    render(0x400000); CHECK(drawn==second);
++    render(0); CHECK(drawn.empty());
++    CHECK(r.core.ta.chunks==6);
++}

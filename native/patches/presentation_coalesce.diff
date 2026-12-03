@@ -1,0 +1,227 @@
+--- /dev/null
++++ b/vendor/dream-recomp/runtime/boot/presentation_gate.hpp
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++#include <cstdint>
++namespace ray2dream {
++struct PresentationState {
++    std::uint64_t render_serial=0, redraw_epoch=0, overlay_revision=0;
++    std::uint32_t address=0, width=0, height=0;
++    bool renderer=false, fps=false, menu=false;
++    bool operator==(const PresentationState&) const = default;
++};
++// Only reuse a successful presentation of the same host-rendered image. Direct VRAM
++// scanout may change without a render; menus and explicit redraw requests always win.
++struct PresentationGate {
++    PresentationState previous{};
++    bool valid=false;
++    bool reuse(const PresentationState& current, bool forced) const {
++        return valid && !forced && current.renderer && !current.menu && previous==current;
++    }
++    void accept(const PresentationState& current) { previous=current; valid=true; }
++    void invalidate() { valid=false; }
++};
++}
+--- a/vendor/dream-recomp/render/include/dream/render/vk/window.h
++++ b/vendor/dream-recomp/render/include/dream/render/vk/window.h
+@@ -129,6 +129,12 @@
+     VkRenderPass render_pass() const noexcept { return render_pass_; }
+     VkFramebuffer framebuffer(std::uint32_t i) const noexcept { return framebuffers_[i]; }
+     VkExtent2D extent() const noexcept { return extent_; }
++    std::uint64_t redraw_epoch() const noexcept { return redraw_epoch_; }
++    struct PresentTiming {
++        double fence=0, acquire=0, submit=0, queue_present=0;
++        std::uint64_t attempts=0, submits=0, presents=0;
++    };
++    const PresentTiming& present_timing() const noexcept { return present_timing_; }
+     const std::string& error() const noexcept { return error_; }
+ 
+ private:
+@@ -156,6 +162,8 @@
+     bool held_[static_cast<unsigned>(Control::Count)]{};
+     bool pressed_[static_cast<unsigned>(Control::Count)]{};
+     bool running_ = true;
++    std::uint64_t redraw_epoch_=0;
++    PresentTiming present_timing_;
+     std::string error_;
+ 
+     // One binding resolved to the codes SDL actually compares against.
+--- a/vendor/dream-recomp/render/src/vk/window.cpp
++++ b/vendor/dream-recomp/render/src/vk/window.cpp
+@@ -2,6 +2,7 @@
+ #include "dream/render/vk/window.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ 
+@@ -12,6 +13,10 @@
+ 
+ namespace {
+ constexpr std::uint32_t kFramesInFlight = 2;
++using PresentClock=std::chrono::steady_clock;
++double elapsed_since(PresentClock::time_point start) {
++    return std::chrono::duration<double>(PresentClock::now()-start).count();
++}
+ 
+ // The keyboard layout, in Control order. Scancodes rather than key codes, so the physical key is
+ // the same wherever the layout puts the letter on it.
+@@ -375,6 +380,8 @@
+     bool captured_this_poll = false;
+     SDL_Event ev;
+     while (SDL_PollEvent(&ev)) {
++        if(ev.type>=SDL_EVENT_WINDOW_FIRST && ev.type<=SDL_EVENT_WINDOW_LAST)
++            ++redraw_epoch_;
+         switch (ev.type) {
+             case SDL_EVENT_QUIT:
+             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+@@ -538,9 +545,14 @@
+ bool Window::begin_frame(std::uint32_t& image_index, VkCommandBuffer& cmd) {
+     if (!swapchain_)
+         return false;
++    ++present_timing_.attempts;
++    auto mark=PresentClock::now();
+     vkWaitForFences(ctx_.device(), 1, &fences_[frame_], VK_TRUE, UINT64_MAX);
++    present_timing_.fence+=elapsed_since(mark);
++    mark=PresentClock::now();
+     const VkResult r = vkAcquireNextImageKHR(ctx_.device(), swapchain_, UINT64_MAX,
+                                              acquired_[frame_], VK_NULL_HANDLE, &image_index);
++    present_timing_.acquire+=elapsed_since(mark);
+     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
+         return false;
+     if (r != VK_SUCCESS) {
+@@ -570,7 +582,10 @@
+     si.pCommandBuffers = &cmd;
+     si.signalSemaphoreCount = 1;
+     si.pSignalSemaphores = &rendered_[frame_];
++    auto mark=PresentClock::now();
+     vkQueueSubmit(ctx_.queue(), 1, &si, fences_[frame_]);
++    present_timing_.submit+=elapsed_since(mark);
++    ++present_timing_.submits;
+ 
+     VkPresentInfoKHR pi{};
+     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+@@ -579,7 +594,10 @@
+     pi.swapchainCount = 1;
+     pi.pSwapchains = &swapchain_;
+     pi.pImageIndices = &image_index;
++    mark=PresentClock::now();
+     const VkResult r = vkQueuePresentKHR(ctx_.queue(), &pi);
++    present_timing_.queue_present+=elapsed_since(mark);
++    ++present_timing_.presents;
+     last_presented_ = image_index;
+     frame_ = (frame_ + 1) % kFramesInFlight;
+     return r == VK_SUCCESS;
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -9,6 +9,7 @@
+ // otherwise the frame or time limit), 1 on a fault, 2 on a setup error.
+ #include <algorithm>
+ #include <chrono>
++#include "presentation_gate.hpp"
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -263,10 +264,12 @@
+     // Returns false when the user has closed the window.
+     bool present(std::uint64_t frame, std::uint64_t guest_cycles) {
+         guest_frame = frame;
++        auto mark=std::chrono::steady_clock::now();
+         if (!window.poll())
+             return false;
+         update_counter(guest_cycles);
+         pump_menu();
++        poll_wall+=std::chrono::duration<double>(std::chrono::steady_clock::now()-mark).count();
+ 
+         dream::render::FramebufferInfo fb;
+         const bool described = dream::render::describe_framebuffer(pvr_.reg_block(), fb);
+@@ -289,9 +292,20 @@
+         if (!have_frame)
+             return true;  // nothing displayable yet: the window keeps its cleared background
+ 
++        const ray2dream::PresentationState state{rendered,window.redraw_epoch(),
++            show_fps?fps_revision:0,shown.address,shown.width,shown.height,
++            from_renderer,show_fps,menu.is_open()};
++        const bool forced=window.pressed(dream::render::vk::Control::ToggleFps) ||
++            window.pressed(dream::render::vk::Control::Screenshot) ||
++            window.pressed(dream::render::vk::Control::Capture);
++        if (coalesce_present && presentation_gate.reuse(state,forced)) {
++            ++coalesced;
++            return true;
++        }
+         std::uint32_t image = 0;
+         VkCommandBuffer cmd = VK_NULL_HANDLE;
+         if (!window.begin_frame(image, cmd)) {
++            presentation_gate.invalidate();
+             window.recreate_swapchain();
+             return true;
+         }
+@@ -300,8 +314,10 @@
+         // picture. Deliberately not into the buffers screenshot() and capture() read: F12 and F11
+         // are meant to produce the game's own pixels, which is what makes one comparable with
+         // another and usable as a reference image.
++        mark=std::chrono::steady_clock::now();
++        bool uploaded;
+         if (show_fps || menu.is_open())
+-            presenter.upload(cmd, source, shown.width, shown.height,
++            uploaded=presenter.upload(cmd, source, shown.width, shown.height,
+                              [this](std::uint32_t* px, std::uint32_t w, std::uint32_t h) {
+                                  if (show_fps)
+                                      draw_counter(px, w, h);
+@@ -310,7 +326,8 @@
+                                      menu.draw(px, w, w, h, window.devices());
+                              });
+         else
+-            presenter.upload(cmd, source, shown.width, shown.height);
++            uploaded=presenter.upload(cmd, source, shown.width, shown.height);
++        upload_wall+=std::chrono::duration<double>(std::chrono::steady_clock::now()-mark).count();
+         VkClearValue clears[2]{};
+         clears[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+         clears[1].depthStencil = {0.0f, 0};
+@@ -333,8 +350,14 @@
+         vkCmdSetScissor(cmd, 0, 1, &scissor);
+         presenter.draw(cmd, window.extent());
+         vkCmdEndRenderPass(cmd);
+-        if (!window.end_frame(image))
++        if (!window.end_frame(image)) {
++            presentation_gate.invalidate();
+             window.recreate_swapchain();
++        } else if (uploaded) {
++            presentation_gate.accept(state);
++        } else {
++            presentation_gate.invalidate();
++        }
+         ++presented;
+         if (window.pressed(dream::render::vk::Control::ToggleFps)) {
+             show_fps = !show_fps;
+@@ -528,6 +551,7 @@
+         const double elapsed = std::chrono::duration<double>(now - fps_mark).count();
+         if (elapsed < 0.5)
+             return;
++        ++fps_revision;
+         fps_shown = static_cast<double>(presented - fps_frames_at_mark) / elapsed;
+         speed_shown = (guest_s - fps_guest_at_mark) / elapsed;
+         fps_mark = now;
+@@ -698,6 +722,10 @@
+     std::string error;
+     std::uint64_t rendered = 0, written_back = 0, presented = 0, palette_changes = 0,
+                   decoded_frames = 0, backgrounds = 0;
++    bool coalesce_present=std::getenv("RAY2DREAM_COALESCE_PRESENT")!=nullptr;
++    ray2dream::PresentationGate presentation_gate;
++    std::uint64_t coalesced=0, fps_revision=0;
++    double poll_wall=0, upload_wall=0;
+     std::uint32_t target_address = 0;
+     std::uint64_t guest_frame = 0;
+     std::vector<std::uint32_t> last_stream;
+@@ -2174,6 +2202,9 @@
+ #ifdef DREAM_WITH_RENDERER
+     if (live) {
+         std::printf("Ray2Dream timing: host=%.3fs render=%.3fs present=%.3fs pacing=%.3fs remaining=%.3fs\n",host_s,render_wall_s,present_wall_s,pace_wall_s,host_s-render_wall_s-present_wall_s-pace_wall_s);
++        const auto& pt=live->window.present_timing();
++        std::printf("Ray2Dream present detail: poll=%.3fs upload=%.3fs fence=%.3fs acquire=%.3fs submit=%.3fs queue_present=%.3fs; attempts=%llu submits=%llu calls=%llu; coalesced=%llu enabled=%d\n",live->poll_wall,live->upload_wall,pt.fence,pt.acquire,pt.submit,pt.queue_present,
++            static_cast<unsigned long long>(pt.attempts),static_cast<unsigned long long>(pt.submits),static_cast<unsigned long long>(pt.presents),static_cast<unsigned long long>(live->coalesced),int(live->coalesce_present));
+         std::printf("Ray2Dream pacing: %llu late rebases, %.3fs wall-clock lag discarded\n", static_cast<unsigned long long>(pacing_rebases), pacing_rebased_s);
+         std::printf(
+             "window: %llu frames drawn (%llu with a background plane), %llu presented (%llu "

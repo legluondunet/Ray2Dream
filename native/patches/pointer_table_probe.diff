@@ -1,0 +1,166 @@
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -8,6 +8,7 @@
+ // Exit code 0 when the run reached the requested stop (the first TA FIFO write with --stop-on-ta,
+ // otherwise the frame or time limit), 1 on a fault, 2 on a setup error.
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include "presentation_gate.hpp"
+ #include <cstdio>
+@@ -2035,6 +2036,74 @@
+     // which is what makes the cause reachable rather than the 220-millionth symptom.
+     const bool stop_on_unmapped = std::getenv("DREAM_STOP_ON_UNMAPPED") != nullptr;
+     bool unmapped_reported = false;
++    // Western V1.003/V1.002: the failing guest routine indexes a 16-pointer table
++    // at root+28. Preserve bounded history without continuous stderr I/O.
++    const bool pointer_probe = std::getenv("RAY2DREAM_TRACE_POINTER_TABLE") &&
++        (cfg.product=="17707N" || cfg.product=="17707D");
++    constexpr std::uint32_t pointer_root_addr=0x8c0bde44u;
++    struct PointerEvent {
++        std::uint64_t frame, cycles;
++        std::uint32_t pc, pr, writer, root, old_value, new_value;
++        int slot;
++        unsigned size;
++    };
++    std::array<PointerEvent,256> pointer_history{};
++    std::uint64_t pointer_events=0;
++    std::uint32_t pointer_root=0;
++    std::array<std::uint32_t,16> pointer_slots{};
++    bool pointer_root_seen=false, pointer_slots_seen=false;
++    auto raw_word=[&](std::uint32_t a) {
++        std::uint32_t v=0;
++        std::memcpy(&v,sys.memory.ram()+(a & (dream::mem::DcMemory::kRamSize-1)),4);
++        return v;
++    };
++    auto pointer_sample=[&](std::uint32_t writer,unsigned size) {
++        if (!pointer_probe) return;
++        auto record=[&](int slot,std::uint32_t old_value,std::uint32_t new_value) {
++            pointer_history[pointer_events++ % pointer_history.size()]={sys.spg.frames(),sys.ctx.cycles,
++                sys.ctx.pc,sys.ctx.pr,writer,pointer_root,old_value,new_value,slot,size};
++        };
++        const auto root=raw_word(pointer_root_addr);
++        if (!pointer_root_seen || root!=pointer_root) {
++            const auto old=pointer_root;
++            pointer_root=root; pointer_root_seen=true; pointer_slots_seen=false;
++            record(-1,old,root);
++        }
++        const auto off=root & (dream::mem::DcMemory::kRamSize-1);
++        const bool valid=(root & 0x1c000000u)==0x0c000000u && !(root&3u) &&
++            off<=dream::mem::DcMemory::kRamSize-100u;
++        sys.memory.ram_probe_table=valid?off+28u:dream::mem::DcMemory::kRamSize;
++        sys.memory.ram_probe_table_size=valid?64u:0u;
++        if (!valid) { pointer_slots_seen=false; return; }
++        for (unsigned i=0;i<16;++i) {
++            const auto value=raw_word(root+28u+4u*i);
++            if (!pointer_slots_seen || value!=pointer_slots[i]) record(static_cast<int>(i),pointer_slots[i],value);
++            pointer_slots[i]=value;
++        }
++        pointer_slots_seen=true;
++    };
++    auto pointer_dump=[&]() {
++        if (!pointer_probe) return;
++        pointer_sample(0,0);
++        std::fprintf(stderr,"Ray2Dream pointer table: root=%08x valid=%u events=%llu (slot -1=root, writer=0 means sampled)\n",
++            pointer_root,unsigned(pointer_slots_seen),static_cast<unsigned long long>(pointer_events));
++        if (pointer_slots_seen) for(unsigned i=0;i<16;++i)
++            std::fprintf(stderr,"  slot %u at %08x = %08x\n",i,pointer_root+28u+i*4u,pointer_slots[i]);
++        const auto begin=pointer_events>pointer_history.size()?pointer_events-pointer_history.size():0;
++        for (auto i=begin;i<pointer_events;++i) {
++            const auto& e=pointer_history[i%pointer_history.size()];
++            std::fprintf(stderr,"  table event frame=%llu cycles=%llu PC=%08x PR=%08x writer=%08x size=%u root=%08x slot=%d %08x -> %08x\n",
++                static_cast<unsigned long long>(e.frame),static_cast<unsigned long long>(e.cycles),e.pc,e.pr,e.writer,e.size,e.root,e.slot,e.old_value,e.new_value);
++        }
++    };
++    if (pointer_probe) {
++        sys.memory.ram_probe_root=pointer_root_addr & (dream::mem::DcMemory::kRamSize-1);
++        sys.memory.ram_probe_root_size=4;
++        sys.memory.on_ram_probe=pointer_sample;
++        pointer_sample(0,0);
++        std::printf("Ray2Dream pointer table probe enabled (bounded history)\n");
++    }
++
+     const bool trace_first_fault = std::getenv("RAY2DREAM_TRACE_FIRST_FAULT") != nullptr;
+     if (stop_on_unmapped || trace_first_fault) {
+         sys.memory.on_unmapped = [&](std::uint32_t addr, unsigned size, bool write) {
+@@ -2054,6 +2123,7 @@
+                          dream::sh4::read_sr(sys.ctx), sys.ctx.fpscr, sys.ctx.spc, sys.ctx.ssr,
+                          sys.ctx.vbr, static_cast<unsigned long long>(sys.ctx.cycles));
+             print_guest_backtrace();
++            pointer_dump();
+             const auto sp = sys.ctx.r[15];
+             // Inspect raw main RAM only, without invoking memory/device callbacks.
+             if ((sp & 0x1c000000u) == 0x0c000000u) {
+@@ -2135,11 +2205,17 @@
+             }
+         }
+         print_guest_backtrace();
++        pointer_dump();
+         std::fflush(stderr);
+     };
+     std::uint64_t sdk_seen_frame=~0ull, sdk_last_render_frame=0, sdk_last_render_count=0;
+     bool sdk_stall_reported=false;
++    std::uint64_t pointer_seen_frame=~0ull;
+     tick = sys.sched.add("watchdog", [&](std::uint64_t now, std::uint64_t) {
++        if (pointer_probe && pointer_seen_frame!=sys.spg.frames()) {
++            pointer_seen_frame=sys.spg.frames();
++            pointer_sample(0,0); // also catch updates from paths that bypass stores
++        }
+         if (trace_sdk_stall && sys.spg.frames()!=sdk_seen_frame) {
+             sdk_seen_frame=sys.spg.frames();
+             if (pvr.renders!=sdk_last_render_count) {
+--- a/runtime/src/mem/dc_memory.cpp
++++ b/runtime/src/mem/dc_memory.cpp
+@@ -215,8 +215,9 @@
+             journal_saw_device = true;
+         // Optional trace: watch IRQ mask changes and PowerVR soft reset writes as well as RAM.
+         static const bool trace_mmio=std::getenv("RAY2DREAM_TRACE_MMIO")!=nullptr;
+-        if(trace_mmio && on_watch_write &&
+-           ((t.mmio_addr>=0x005f6910u && t.mmio_addr<=0x005f6938u) || t.mmio_addr==0x005f8008u))
++        static const bool trace_mask=std::getenv("RAY2DREAM_TRACE_SDK_STALL")!=nullptr;
++        if(on_watch_write && ((trace_mask && t.mmio_addr==0x005f6930u) ||
++           (trace_mmio && ((t.mmio_addr>=0x005f6910u && t.mmio_addr<=0x005f6938u) || t.mmio_addr==0x005f8008u))))
+             on_watch_write(a,static_cast<std::uint32_t>(v),sizeof(T));
+         t.mmio->write(t.mmio_addr, static_cast<std::uint32_t>(v), sizeof(T));
+     }
+--- a/runtime/include/dream/runtime/mem/dc_memory.h
++++ b/runtime/include/dream/runtime/mem/dc_memory.h
+@@ -113,6 +113,15 @@
+     // the guest address and value (the launcher's DREAM_WATCH_WRITE).
+     std::uint32_t watch_lo = 1, watch_hi = 0;
+     std::function<void(std::uint32_t addr, std::uint32_t value, unsigned size)> on_watch_write;
++    // Optional bounded, alias-aware probe of two ranges in physical main RAM. Call after stores.
++    std::uint32_t ram_probe_root = kRamSize, ram_probe_table = kRamSize;
++    unsigned ram_probe_root_size = 0, ram_probe_table_size = 0;
++    std::function<void(std::uint32_t addr, unsigned size)> on_ram_probe;
++    static constexpr bool probe_overlap(std::uint32_t off, unsigned size,
++                                        std::uint32_t start, unsigned count) noexcept {
++        return count && off < start + count && start < off + size;
++    }
++
+ 
+     // Development aid: a rolling hash of every guest store. Two runs of the same program that
+     // agree on this did the same thing, whether one was translated and the other interpreted, so
+@@ -164,7 +173,7 @@
+     // True when either the hash or the watch is armed, so the cold paths can skip the per-word
+     // loop entirely.
+     bool tracing_writes() const noexcept {
+-        return hash_writes || (on_watch_write && watch_lo < watch_hi);
++        return hash_writes || (on_watch_write && watch_lo < watch_hi) || bool(on_ram_probe);
+     }
+     // Every path that writes guest RAM reports through here, not just DcMemory::store. The hash
+     // and the watch were originally wired into the store path alone, which left store-queue
+@@ -176,6 +185,13 @@
+             note_write(addr, value, size);
+         if ((addr & 0x1FFFFFFFu) >= watch_lo && (addr & 0x1FFFFFFFu) < watch_hi && on_watch_write)
+             on_watch_write(addr, static_cast<std::uint32_t>(value), size);
++        if (on_ram_probe && (addr & 0x1c000000u) == 0x0c000000u) {
++            const auto off = addr & (kRamSize - 1);
++            if (probe_overlap(off, size, ram_probe_root, ram_probe_root_size) ||
++                probe_overlap(off, size, ram_probe_table, ram_probe_table_size))
++                on_ram_probe(addr, size);
++        }
++
+     }
+ 
+     // Development aid: an access to an address that is in no region at all, called before it is

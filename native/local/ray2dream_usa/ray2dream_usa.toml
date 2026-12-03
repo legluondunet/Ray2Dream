@@ -1,0 +1,36 @@
+[game]
+id = "ray2dream_usa"
+title = "RAYMAN 2 THE GREAT ESCAPE"
+region = "USA"
+product = "17707N"
+[disc]
+image = "Rayman2.chd"
+[binary]
+path = "BOOT.BIN"
+load_address = 0x8C010000
+link_address = 0x0C010000
+entry = 0x8C010000
+[[relocations]]
+source = 0x0C0E3974
+size = 0x34
+dest = 0x8C000000
+entries = [0x8C000000]
+[[relocations]]
+source = 0x0C0E38E0
+size = 0x3C
+dest = 0x8C000100
+entries = [0x8C000100]
+[[relocations]]
+source = 0x0C0E38E0
+size = 0x3C
+dest = 0x8C000400
+entries = [0x8C000400]
+[[relocations]]
+source = 0x0C0E3918
+size = 0x60
+dest = 0x8C000600
+entries = [0x8C000600]
+[functions]
+pointers = true
+sweep = true
+extra = [0x0C01D520, 0x0C01D532, 0x0C038D20, 0x0C0E618E, 0x0C0E6198, 0x0C0E6260, 0x0C0E6272, 0x0C0E6276, 0x0C0E6292]

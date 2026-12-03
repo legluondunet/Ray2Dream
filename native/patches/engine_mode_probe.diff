@@ -1,0 +1,100 @@
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -2038,7 +2038,9 @@
+     bool unmapped_reported = false;
+     // Western V1.003/V1.002: the failing guest routine indexes a 16-pointer table
+     // at root+28. Preserve bounded history without continuous stderr I/O.
+-    const bool pointer_probe = std::getenv("RAY2DREAM_TRACE_POINTER_TABLE") &&
++    const bool engine_probe = std::getenv("RAY2DREAM_TRACE_ENGINE") &&
++        (cfg.product=="17707N" || cfg.product=="17707D");
++    const bool pointer_probe = !engine_probe && std::getenv("RAY2DREAM_TRACE_POINTER_TABLE") &&
+         (cfg.product=="17707N" || cfg.product=="17707D");
+     constexpr std::uint32_t pointer_root_addr=0x8c0bde44u;
+     struct PointerEvent {
+@@ -2057,6 +2059,59 @@
+         std::memcpy(&v,sys.memory.ram()+(a & (dream::mem::DcMemory::kRamSize-1)),4);
+         return v;
+     };
++    // Engine.c dispatcher and ERM record in the verified western executable.
++    // Two existing alias-aware watch ranges, no changes to guest data or dispatch.
++    constexpr std::uint32_t engine_mode_addr=0x8c123b08u, erm_addr=0x8c11f6acu;
++    struct EngineEvent {
++        std::uint64_t frame,cycles;
++        std::uint32_t pc,pr,writer,mode,error,detail;
++    };
++    std::array<EngineEvent,128> engine_history{};
++    std::uint64_t engine_events=0;
++    std::uint32_t last_mode=~0u,last_error=~0u,last_detail=~0u;
++    unsigned engine_backtraces=0;
++    auto engine_sample=[&](std::uint32_t writer,unsigned) {
++        if (!engine_probe) return;
++        const auto mode=raw_word(engine_mode_addr)&255u;
++        const auto error=raw_word(erm_addr),detail=raw_word(erm_addr+4);
++        if(mode==last_mode && error==last_error && detail==last_detail)return;
++        const bool changed_mode=mode!=last_mode;
++        const bool new_error=(error&0xffffu)!=0 && (error&0xffffu)!=(last_error&0xffffu);
++        engine_history[engine_events++%engine_history.size()]={sys.spg.frames(),sys.ctx.cycles,
++            sys.ctx.pc,sys.ctx.pr,writer,mode,error,detail};
++        if ((changed_mode || new_error) && writer && engine_backtraces<32) {
++            ++engine_backtraces;
++            std::fprintf(stderr,"Ray2Dream engine event: frame=%llu cycles=%llu PC=%08x PR=%08x writer=%08x mode=%u ERM=%08x detail=%08x\n",
++                static_cast<unsigned long long>(sys.spg.frames()),static_cast<unsigned long long>(sys.ctx.cycles),
++                sys.ctx.pc,sys.ctx.pr,writer,mode,error,detail);
++            for(unsigned i=0;i<16;i+=4)std::fprintf(stderr,"  r%-2u %08x r%-2u %08x r%-2u %08x r%-2u %08x\n",i,sys.ctx.r[i],i+1,sys.ctx.r[i+1],i+2,sys.ctx.r[i+2],i+3,sys.ctx.r[i+3]);
++            print_guest_backtrace();
++        }
++        last_mode=mode;last_error=error;last_detail=detail;
++    };
++    auto engine_dump=[&]() {
++        if(!engine_probe)return;
++        engine_sample(0,0);
++        std::fprintf(stderr,"Ray2Dream engine history: %llu events mode=%u ERM=%08x detail=%08x\n",static_cast<unsigned long long>(engine_events),last_mode,last_error,last_detail);
++        const auto begin=engine_events>engine_history.size()?engine_events-engine_history.size():0;
++        for(auto i=begin;i<engine_events;++i){const auto& e=engine_history[i%engine_history.size()];
++            std::fprintf(stderr,"  engine history frame=%llu cycles=%llu PC=%08x PR=%08x writer=%08x mode=%u ERM=%08x detail=%08x\n",static_cast<unsigned long long>(e.frame),static_cast<unsigned long long>(e.cycles),e.pc,e.pr,e.writer,e.mode,e.error,e.detail);}
++        for(unsigned i=0;i<16;i+=4)std::fprintf(stderr,"  ERM record +%u = %08x\n",i,raw_word(erm_addr+i));
++        // Bounded raw formatted message, not interpreted as a format string.
++        char msg[257]{};
++        const auto* src=sys.memory.ram()+((erm_addr+16)&(dream::mem::DcMemory::kRamSize-1));
++        for(unsigned i=0;i<256 && src[i];++i)msg[i]=src[i]>=32 && src[i]<=126 ? static_cast<char>(src[i]):'.';
++        std::fprintf(stderr,"  ERM formatted message (raw): %s\n",msg);
++    };
++    if(engine_probe){
++        sys.memory.ram_probe_root=engine_mode_addr&(dream::mem::DcMemory::kRamSize-1);
++        sys.memory.ram_probe_root_size=1;
++        sys.memory.ram_probe_table=erm_addr&(dream::mem::DcMemory::kRamSize-1);
++        sys.memory.ram_probe_table_size=16;
++        sys.memory.on_ram_probe=engine_sample;
++        engine_sample(0,0);
++        std::printf("Ray2Dream engine mode/ERM probe enabled (bounded history)\n");
++    }
+     auto pointer_sample=[&](std::uint32_t writer,unsigned size) {
+         if (!pointer_probe) return;
+         auto record=[&](int slot,std::uint32_t old_value,std::uint32_t new_value) {
+@@ -2124,6 +2179,7 @@
+                          sys.ctx.vbr, static_cast<unsigned long long>(sys.ctx.cycles));
+             print_guest_backtrace();
+             pointer_dump();
++            engine_dump();
+             const auto sp = sys.ctx.r[15];
+             // Inspect raw main RAM only, without invoking memory/device callbacks.
+             if ((sp & 0x1c000000u) == 0x0c000000u) {
+@@ -2206,15 +2262,17 @@
+         }
+         print_guest_backtrace();
+         pointer_dump();
++        engine_dump();
+         std::fflush(stderr);
+     };
+     std::uint64_t sdk_seen_frame=~0ull, sdk_last_render_frame=0, sdk_last_render_count=0;
+     bool sdk_stall_reported=false;
+     std::uint64_t pointer_seen_frame=~0ull;
+     tick = sys.sched.add("watchdog", [&](std::uint64_t now, std::uint64_t) {
+-        if (pointer_probe && pointer_seen_frame!=sys.spg.frames()) {
++        if ((pointer_probe || engine_probe) && pointer_seen_frame!=sys.spg.frames()) {
+             pointer_seen_frame=sys.spg.frames();
+             pointer_sample(0,0); // also catch updates from paths that bypass stores
++            engine_sample(0,0);
+         }
+         if (trace_sdk_stall && sys.spg.frames()!=sdk_seen_frame) {
+             sdk_seen_frame=sys.spg.frames();

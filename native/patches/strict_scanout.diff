@@ -1,0 +1,171 @@
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -208,14 +208,36 @@
+         // every frame.
+         if (renderer.textures().set_palette(pvr_.reg_block() + 0x1000 / 4, palette_format()))
+             ++palette_changes;
+-        if (!offscreen.render(renderer, frame, geometry)) {
++        auto* destination = &offscreen;
++        const auto address = dream::render::describe_render_target(pvr_.reg_block()).address;
++        if (strict_scanout) {
++            if (!primary_serial || primary_address == address) {
++                destination = &offscreen;
++            } else if (!secondary_serial || secondary_address == address) {
++                if (!second_ready) {
++                    second_ready = second_offscreen.create(window.context(), offscreen.width(), offscreen.height());
++                    if (!second_ready) {
++                        std::fprintf(stderr, "Ray2Dream: second target allocation failed; using legacy scanout\n");
++                        strict_scanout = false;
++                    }
++                }
++                if (strict_scanout) destination = &second_offscreen;
++            } else {
++                std::fprintf(stderr, "Ray2Dream: third render target %08x; using legacy scanout\n", address);
++                strict_scanout = false;
++            }
++        }
++        if (!destination->render(renderer, frame, geometry)) {
+             if (!reported_error) {
+                 reported_error = true;
+-                std::fprintf(stderr, "render: %s\n", offscreen.error().c_str());
++                std::fprintf(stderr, "render: %s\n", destination->error().c_str());
+             }
+             return;
+         }
+         ++rendered;
++        latest_offscreen = destination;
++        if (destination == &offscreen) { primary_address = address; primary_serial = rendered; }
++        else { secondary_address = address; secondary_serial = rendered; }
+         if (transition_trace) trace_render(frame, frame_number);
+         // Synchronized diagnostic: the just-rendered pixels, current registers and
+         // texture source memory are captured before optional framebuffer writeback.
+@@ -296,8 +318,8 @@
+             targets_.push_back(target.address);
+         if (!writeback)
+             return;
+-        if (!dream::render::encode_framebuffer(target, offscreen.pixels(), offscreen.width(),
+-                                               offscreen.height(), memory_.vram(),
++        if (!dream::render::encode_framebuffer(target, latest_offscreen->pixels(), latest_offscreen->width(),
++                                               latest_offscreen->height(), memory_.vram(),
+                                                dream::mem::DcMemory::kVramSize))
+             return;
+         ++written_back;
+@@ -334,10 +356,24 @@
+         // than a copy of it squeezed back through the guest's pixel format. This is also what makes
+         // --scale visible: the window gets the full rendered resolution.
+         from_renderer = described && fb.enabled && rendered_into(fb.address);
++        displayed_offscreen = latest_offscreen;
++        std::uint64_t displayed_serial = rendered;
++        if (from_renderer && strict_scanout) {
++            if (primary_serial && fb.address == primary_address) {
++                displayed_offscreen = &offscreen;
++                displayed_serial = primary_serial;
++            } else if (secondary_serial && fb.address == secondary_address) {
++                displayed_offscreen = &second_offscreen;
++                displayed_serial = secondary_serial;
++            } else {
++                from_renderer = false;
++            }
++            if (from_renderer && displayed_serial != rendered) ++older_target_selected;
++        }
+         if (from_renderer) {
+             shown = fb;
+-            shown.width = offscreen.width();
+-            shown.height = offscreen.height();
++            shown.width = displayed_offscreen->width();
++            shown.height = displayed_offscreen->height();
+             have_frame = true;
+         } else if (described && fb.enabled &&
+                    dream::render::decode_framebuffer(fb, memory_.vram(),
+@@ -350,12 +386,16 @@
+             std::fprintf(transition_trace, "V %llu %llu %08x %08x %d %d\n",
+                 static_cast<unsigned long long>(frame), static_cast<unsigned long long>(rendered),
+                 fb.address, target_address, int(from_renderer), int(described && fb.enabled));
++            if (from_renderer)
++                std::fprintf(transition_trace, "S %llu %llu %llu %08x\n",
++                    static_cast<unsigned long long>(frame), static_cast<unsigned long long>(rendered),
++                    static_cast<unsigned long long>(displayed_serial), fb.address);
+             if (frame % 60 == 0) std::fflush(transition_trace);
+         }
+         if (!have_frame)
+             return true;  // nothing displayable yet: the window keeps its cleared background
+ 
+-        const ray2dream::PresentationState state{rendered,window.redraw_epoch(),
++        const ray2dream::PresentationState state{displayed_serial,window.redraw_epoch(),
+             show_fps?fps_revision:0,shown.address,shown.width,shown.height,
+             from_renderer,show_fps,menu.is_open()};
+         const bool forced=window.pressed(dream::render::vk::Control::ToggleFps) ||
+@@ -372,7 +412,7 @@
+             window.recreate_swapchain();
+             return true;
+         }
+-        const std::uint32_t* source = from_renderer ? offscreen.pixels() : pixels.data();
++        const std::uint32_t* source = from_renderer ? displayed_offscreen->pixels() : pixels.data();
+         // Composited into the frame as it is handed to the GPU, so it costs no extra copy of the
+         // picture. Deliberately not into the buffers screenshot() and capture() read: F12 and F11
+         // are meant to produce the game's own pixels, which is what makes one comparable with
+@@ -380,9 +420,9 @@
+         mark=std::chrono::steady_clock::now();
+         bool uploaded;
+         const bool direct_copy = gpu_present && from_renderer && !show_fps && !menu.is_open()
+-                                 && offscreen.transfer_source();
++                                 && displayed_offscreen->transfer_source();
+         if (direct_copy) {
+-            uploaded=presenter.upload_image(cmd, offscreen.transfer_source(), shown.width, shown.height);
++            uploaded=presenter.upload_image(cmd, displayed_offscreen->transfer_source(), shown.width, shown.height);
+             ++gpu_uploads;
+         } else if (show_fps || menu.is_open())
+             uploaded=presenter.upload(cmd, source, shown.width, shown.height,
+@@ -674,7 +714,7 @@
+         if (!f)
+             return;
+         std::fprintf(f, "P6\n%u %u\n255\n", shown.width, shown.height);
+-        const std::uint32_t* src = from_renderer ? offscreen.pixels() : pixels.data();
++        const std::uint32_t* src = from_renderer ? displayed_offscreen->pixels() : pixels.data();
+         const std::size_t n = static_cast<std::size_t>(shown.width) * shown.height;
+         std::vector<unsigned char> rgb(n * 3);
+         for (std::size_t i = 0; i < n; ++i) {
+@@ -708,9 +748,9 @@
+         write(".vram",memory_.vram(),dream::mem::DcMemory::kVramSize);
+         write(".vram.regs",pvr_.reg_block(),0x2000);
+         if(FILE* f=std::fopen((base+".ppm").c_str(),"wb")) {
+-            const auto width=offscreen.width(),height=offscreen.height();
++            const auto width=latest_offscreen->width(),height=latest_offscreen->height();
+             std::fprintf(f,"P6\n%u %u\n255\n",width,height);
+-            const auto* rgba=offscreen.pixels();
++            const auto* rgba=latest_offscreen->pixels();
+             if(rgba) {
+                 std::vector<unsigned char> rgb(static_cast<std::size_t>(width)*height*3);
+                 for(std::size_t i=0;i<rgb.size()/3;++i) {
+@@ -759,7 +799,7 @@
+                          renderer.textures().overwritten);
+             std::fprintf(f, "display: %s\n", shown.describe().c_str());
+             std::fprintf(f, "source: %s\n", from_renderer ? "the renderer" : "video memory");
+-            std::fprintf(f, "parameter words: %zu\n", last_stream.size());
++            std::fprintf(f, "parameter words: %zu (latest render, not necessarily displayed target)\n", last_stream.size());
+             std::fclose(f);
+         }
+         std::printf("captured %s.{ppm,ta,vram,vram.regs,txt} at guest frame %llu\n", stem,
+@@ -785,7 +825,13 @@
+ 
+     dream::render::vk::Window window;
+     dream::render::vk::Renderer renderer;
+-    dream::render::vk::Offscreen offscreen;
++    dream::render::vk::Offscreen offscreen, second_offscreen;
++    dream::render::vk::Offscreen* latest_offscreen = &offscreen;
++    dream::render::vk::Offscreen* displayed_offscreen = &offscreen;
++    bool strict_scanout = std::getenv("RAY2DREAM_STRICT_SCANOUT") != nullptr;
++    bool second_ready = false;
++    std::uint32_t primary_address = 0, secondary_address = 0;
++    std::uint64_t primary_serial = 0, secondary_serial = 0, older_target_selected = 0;
+     dream::render::vk::Presenter presenter;
+     dream::render::DisplayList decoder;
+     dream::render::vk::FrameGeometry geometry;
+@@ -2296,6 +2342,7 @@
+         const auto& pt=live->window.present_timing();
+         std::printf("Ray2Dream present detail: poll=%.3fs upload=%.3fs fence=%.3fs acquire=%.3fs submit=%.3fs queue_present=%.3fs; attempts=%llu submits=%llu calls=%llu; coalesced=%llu enabled=%d\n",live->poll_wall,live->upload_wall,pt.fence,pt.acquire,pt.submit,pt.queue_present,
+             static_cast<unsigned long long>(pt.attempts),static_cast<unsigned long long>(pt.submits),static_cast<unsigned long long>(pt.presents),static_cast<unsigned long long>(live->coalesced),int(live->coalesce_present));
++        std::printf("Ray2Dream scanout: strict=%d second_target=%d older_target_vblanks=%llu\n", int(live->strict_scanout), int(live->second_ready), static_cast<unsigned long long>(live->older_target_selected));
+         std::printf("Ray2Dream upload path: GPU=%llu CPU=%llu enabled=%d\n", static_cast<unsigned long long>(live->gpu_uploads), static_cast<unsigned long long>(live->cpu_uploads), int(live->gpu_present));
+         std::printf("Ray2Dream pacing: %llu late rebases, %.3fs wall-clock lag discarded\n", static_cast<unsigned long long>(pacing_rebases), pacing_rebased_s);
+         std::printf(

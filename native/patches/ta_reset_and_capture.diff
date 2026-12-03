@@ -1,0 +1,213 @@
+--- a/runtime/src/pvr/core.cpp
++++ b/runtime/src/pvr/core.cpp
+@@ -1,6 +1,8 @@
+ #include "dream/runtime/pvr/core.h"
+ 
+ #include <cstring>
++#include <cstdlib>
++#include <cstdio>
+ 
+ namespace dream::pvr {
+ 
+@@ -43,10 +45,18 @@
+     return pcw_col_type(pcw) == 1 || pcw_volume(pcw);  // vertex types 5, 6, 11..14
+ }
+ 
++void Ta::reset_parser() noexcept {
++    state_ = kNs;
++    pending_v64_ = false;
++}
++
++void Ta::continue_list() noexcept {
++    reset_parser();
++    current_list = 7;
++}
++
+ void Ta::reset() noexcept {
+-    state_ = kNs;
+-    current_list = 7;
+-    pending_v64_ = false;
++    continue_list();
+     lists = {};
+     stream.clear();
+ }
+@@ -174,6 +184,12 @@
+ 
+ void Core::start_render() {
+     ++renders;
++    if (std::getenv("RAY2DREAM_TRACE_TA")) {
++        std::fprintf(stderr,"TA render=%llu param=%08x isp=%08x ol=%08x words=%zu lists=%u/%u/%u/%u/%u ends=%u/%u/%u/%u/%u\n",
++            static_cast<unsigned long long>(renders),reg(kParamBase),reg(kTaIspBase),reg(kTaOlBase),ta.stream.size(),
++            ta.lists[0].polygons,ta.lists[1].modvols,ta.lists[2].polygons,ta.lists[3].modvols,ta.lists[4].polygons,
++            ta.lists[0].ends,ta.lists[1].ends,ta.lists[2].ends,ta.lists[3].ends,ta.lists[4].ends);
++    }
+     if (on_render)
+         on_render(ta.stream);
+     const std::uint64_t cycles = render_base_cycles + render_cycles_per_word * ta.stream.size();
+@@ -313,18 +329,28 @@
+         case kTaListInit:
+             if (value >> 31) {
+                 ++list_inits;
++                if (std::getenv("RAY2DREAM_TRACE_TA"))
++                    std::fprintf(stderr,"TA init=%llu param=%08x isp=%08x ol=%08x discarded=%zu\n",
++                        static_cast<unsigned long long>(list_inits),reg(kParamBase),reg(kTaIspBase),reg(kTaOlBase),ta.stream.size());
+                 ta.reset();
+                 regs_[kTaNextOpb >> 2] = regs_[kTaNextOpbInit >> 2];
+                 regs_[kTaItpCurrent >> 2] = regs_[kTaIspBase >> 2];
+             }
+             return;
+         case kTaListCont:
+-            ta.reset();
++            if (std::getenv("RAY2DREAM_TRACE_TA"))
++                std::fprintf(stderr,"TA continue isp=%08x ol=%08x words=%zu\n",reg(kTaIspBase),reg(kTaOlBase),ta.stream.size());
++            if (std::getenv("RAY2DREAM_LEGACY_TA_RESET")) ta.reset();
++            else ta.continue_list();
+             return;
+         case kSoftReset:
+             regs_[off >> 2] = value;
+-            if (value & 1u)
+-                ta.reset();
++            if (value & 1u) {
++                if (std::getenv("RAY2DREAM_TRACE_TA"))
++                    std::fprintf(stderr,"TA soft-reset isp=%08x ol=%08x words=%zu\n",reg(kTaIspBase),reg(kTaOlBase),ta.stream.size());
++                if (std::getenv("RAY2DREAM_LEGACY_TA_RESET")) ta.reset();
++                else ta.reset_parser();
++            }
+             return;
+         case kFbRCtrl: {
+             const bool changed = ((regs_[off >> 2] ^ value) >> 23) & 1u;
+--- a/runtime/include/dream/runtime/pvr/core.h
++++ b/runtime/include/dream/runtime/pvr/core.h
+@@ -40,6 +40,8 @@
+ class Ta {
+ public:
+     void reset() noexcept;
++    void reset_parser() noexcept;
++    void continue_list() noexcept;
+     void feed(const std::uint32_t words[8]);
+     std::function<void(unsigned list)> on_list_end;
+ 
+--- a/runtime/tests/test_pvr.cpp
++++ b/runtime/tests/test_pvr.cpp
+@@ -152,3 +152,31 @@
+         m.write32(0x10000000u + 4 * i, i == 0 ? Rig::pcw(pvr::kEndOfList, pvr::kOpaque) : 0);
+     CHECK(r.core.ta.chunks == before + 1);
+ }
++
++TEST_CASE("pvr: parser reset and continuation retain submitted parameters") {
++    Rig r;
++    auto& m=r.sys.memory;
++    r.list_init();
++    r.chunk(Rig::pcw(pvr::kPolygonOrModVol,pvr::kOpaque));
++    r.chunk(Rig::pcw(pvr::kVertex,0,0,true));
++    r.chunk(Rig::pcw(pvr::kEndOfList,pvr::kOpaque));
++    const auto first=r.core.ta.stream;
++    m.write32(0xA05F8008u,1); // reset parser, not the parameter buffer
++    m.write32(0xA05F8008u,0);
++    CHECK(r.core.ta.stream==first);
++    m.write32(0xA05F8160u,0x80000000u); // continue the existing buffer
++    CHECK(r.core.ta.stream==first);
++    r.chunk(Rig::pcw(pvr::kPolygonOrModVol,pvr::kTranslucent));
++    r.chunk(Rig::pcw(pvr::kVertex,0,0,true));
++    r.chunk(Rig::pcw(pvr::kEndOfList,pvr::kTranslucent));
++    CHECK(r.core.ta.stream.size()==first.size()+24);
++    CHECK(r.core.ta.lists[pvr::kOpaque].ends==1);
++    CHECK(r.core.ta.lists[pvr::kTranslucent].ends==1);
++    CHECK(r.sys.holly.raised(holly::Irq::TransDone));
++    std::vector<std::uint32_t> rendered;
++    r.core.on_render=[&](const auto& words){rendered=words;};
++    m.write32(0xA05F8014u,0);
++    CHECK(rendered==r.core.ta.stream);
++    r.list_init();
++    CHECK(r.core.ta.stream.empty());
++}
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -154,7 +154,7 @@
+ 
+     // The guest has handed the hardware a display list. Draw it, then put the result where the
+     // hardware would have put it.
+-    void render(const std::vector<std::uint32_t>& stream) {
++    void render(const std::vector<std::uint32_t>& stream, std::uint64_t frame_number) {
+         last_stream = stream;  // kept so F11 can write the list that drew what is on screen
+         decoder.reset();
+         decoder.feed_stream(stream.data(), stream.size());
+@@ -181,8 +181,13 @@
+             }
+             return;
+         }
++        ++rendered;
++        // Synchronized diagnostic: the just-rendered pixels, current registers and
++        // texture source memory are captured before optional framebuffer writeback.
++        if (std::getenv("RAY2DREAM_PERIODIC_RENDER_CAPTURES") && capture_at &&
++            render_captures < 8 && frame_number >= capture_at + 600ull * render_captures)
++            capture_render(frame_number);
+         write_back();
+-        ++rendered;
+     }
+ 
+     // True for a buffer the renderer has drawn into at some point. A title alternates between two
+@@ -569,6 +574,41 @@
+     // numbers that say where the run had got to. A report that comes with one of these can be
+     // rendered again offline with dream_render_view; a report without one is a description of a
+     // picture nobody else can see.
++    void capture_render(std::uint64_t frame_number) {
++        char stem[64];
++        std::snprintf(stem,sizeof stem,"render-capture-%03u",render_captures++);
++        const std::string base(stem);
++        auto write=[&](const std::string& suffix,const void* bytes,std::size_t count) {
++            if(FILE* f=std::fopen((base+suffix).c_str(),"wb")) {
++                if(std::fwrite(bytes,1,count,f)!=count)
++                    std::fprintf(stderr,"short write: %s%s\n",stem,suffix.c_str());
++                std::fclose(f);
++            }
++        };
++        write(".ta",last_stream.data(),last_stream.size()*sizeof(std::uint32_t));
++        write(".vram",memory_.vram(),dream::mem::DcMemory::kVramSize);
++        write(".vram.regs",pvr_.reg_block(),0x2000);
++        if(FILE* f=std::fopen((base+".ppm").c_str(),"wb")) {
++            const auto width=offscreen.width(),height=offscreen.height();
++            std::fprintf(f,"P6\n%u %u\n255\n",width,height);
++            const auto* rgba=offscreen.pixels();
++            if(rgba) {
++                std::vector<unsigned char> rgb(static_cast<std::size_t>(width)*height*3);
++                for(std::size_t i=0;i<rgb.size()/3;++i) {
++                    const auto v=rgba[i];rgb[3*i]=v;rgb[3*i+1]=v>>8;rgb[3*i+2]=v>>16;
++                }
++                std::fwrite(rgb.data(),1,rgb.size(),f);
++            }
++            std::fclose(f);
++        }
++        if(FILE* f=std::fopen((base+".txt").c_str(),"w")) {
++            std::fprintf(f,"render %llu guest frame %llu, words %zu\n",
++                static_cast<unsigned long long>(rendered),static_cast<unsigned long long>(frame_number),last_stream.size());
++            std::fclose(f);
++        }
++        std::printf("synchronized %s: render %llu guest frame %llu\n",stem,
++            static_cast<unsigned long long>(rendered),static_cast<unsigned long long>(frame_number));
++    }
+     void capture() {
+         char stem[64];
+         std::snprintf(stem, sizeof stem, "capture-%03u", captures++);
+@@ -638,7 +678,7 @@
+     std::uint32_t target_address = 0;
+     std::uint64_t guest_frame = 0;
+     std::vector<std::uint32_t> last_stream;
+-    unsigned screenshots = 0, captures = 0;
++    unsigned screenshots = 0, captures = 0, render_captures = 0;
+     // The on-screen counter. Two numbers, because they answer different questions: how smooth it
+     // looks (frames actually presented per second of wall clock) and whether it is keeping up
+     // (guest time elapsed per second of wall clock, where 1.00x is the console's own pace).
+@@ -1677,10 +1717,10 @@
+         live->load_bindings();
+         std::printf("F1 (or a pad's select button) opens the controller bindings\n");
+         auto previous_render = std::move(pvr.on_render);
+-        pvr.on_render = [&live, previous_render](const std::vector<std::uint32_t>& stream) {
++        pvr.on_render = [&live, &sys, previous_render](const std::vector<std::uint32_t>& stream) {
+             if (previous_render)
+                 previous_render(stream);
+-            live->render(stream);
++            live->render(stream,sys.spg.frames());
+         };
+         // Real time, so the title runs at the speed it was written for. The guest clock is the
+         // reference: sleep only while ahead of it, never speed anything up to catch up, because a

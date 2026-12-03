@@ -1,0 +1,189 @@
+--- a/vendor/dream-recomp/render/shaders/geometry.frag
++++ b/vendor/dream-recomp/render/shaders/geometry.frag
+@@ -72,9 +72,10 @@
+     const float inv_w = v_uv.z;
+     vec4 base = v_base / inv_w;
+     vec4 offset_colour = v_offset / inv_w;
++    bool bump = (push.mode & 2048) != 0;
+     if((push.mode&512)!=0 && in_shadow(inv_w)) {
+         base.rgb*=fog.shadow_params.y;
+-        offset_colour.rgb*=fog.shadow_params.y;
++        if (!bump) offset_colour.rgb*=fog.shadow_params.y;
+     }
+     // "Use alpha" clear means the surface is opaque however its colours are encoded: the vertex
+     // alpha is data for something else and must not reach the blender. Crazy Taxi's title logo is
+@@ -90,8 +91,17 @@
+ 
+     if ((push.mode & 4) != 0) {
+         vec4 texel = texture(tex, v_uv.xy / inv_w);
+-        if ((push.mode & 8) != 0)
++        if (bump) {
++            // PVR S/R spherical normal angles and offset K1/K2/K3/Q.
++            const float pi = 3.141592653589793;
++            float s = (pi * 0.5) * dot(texel.ar, vec2(240.0,15.0)) / 255.0;
++            float r = (pi * 2.0) * dot(texel.gb, vec2(240.0,15.0)) / 255.0;
++            float light = offset_colour.a + offset_colour.r * sin(s)
++                + offset_colour.g * cos(s) * cos(r - 2.0*pi*offset_colour.b);
++            texel = vec4(1.0,1.0,1.0,clamp(light,0.0,1.0));
++        } else if ((push.mode & 8) != 0) {
+             texel.a = 1.0;
++        }
+         const int shading = push.mode & 3;
+         if (shading == 0) {  // decal
+             colour = vec4(texel.rgb, texel.a);
+@@ -103,12 +113,12 @@
+             colour = vec4(texel.rgb * base.rgb, texel.a * base.a);
+         }
+     }
+-    if ((push.mode & 16) != 0)
++    if (!bump && (push.mode & 16) != 0)
+         colour.rgb += offset_colour.rgb;
+ 
+     if(fog_enabled && fog_mode==0)
+         colour.rgb=mix(colour.rgb,fog.table_colour.rgb,fog_coefficient(inv_w));
+-    if(fog_enabled && fog_mode==1 && (push.mode&16)!=0)
++    if(fog_enabled && fog_mode==1 && (push.mode&16)!=0 && !bump)
+         colour.rgb=mix(colour.rgb,fog.vertex_colour.rgb,clamp(offset_colour.a,0.0,1.0));
+ 
+     // Punch-through polygons are opaque geometry with holes in it: the hardware keeps or discards
+--- a/vendor/dream-recomp/render/shaders/geometry_oit.frag
++++ b/vendor/dream-recomp/render/shaders/geometry_oit.frag
+@@ -79,9 +79,10 @@
+     const float inv_w = v_uv.z;
+     vec4 base = v_base / inv_w;
+     vec4 offset_colour = v_offset / inv_w;
++    bool bump = (push.mode & 2048) != 0;
+     if((push.mode&512)!=0 && in_shadow(inv_w)) {
+         base.rgb*=fog.shadow_params.y;
+-        offset_colour.rgb*=fog.shadow_params.y;
++        if (!bump) offset_colour.rgb*=fog.shadow_params.y;
+     }
+     // "Use alpha" clear means the surface is opaque however its colours are encoded: the vertex
+     // alpha is data for something else and must not reach the blender. Crazy Taxi's title logo is
+@@ -97,8 +98,17 @@
+ 
+     if ((push.mode & 4) != 0) {
+         vec4 texel = texture(tex, v_uv.xy / inv_w);
+-        if ((push.mode & 8) != 0)
++        if (bump) {
++            // PVR S/R spherical normal angles and offset K1/K2/K3/Q.
++            const float pi = 3.141592653589793;
++            float s = (pi * 0.5) * dot(texel.ar, vec2(240.0,15.0)) / 255.0;
++            float r = (pi * 2.0) * dot(texel.gb, vec2(240.0,15.0)) / 255.0;
++            float light = offset_colour.a + offset_colour.r * sin(s)
++                + offset_colour.g * cos(s) * cos(r - 2.0*pi*offset_colour.b);
++            texel = vec4(1.0,1.0,1.0,clamp(light,0.0,1.0));
++        } else if ((push.mode & 8) != 0) {
+             texel.a = 1.0;
++        }
+         const int shading = push.mode & 3;
+         if (shading == 0) {  // decal
+             colour = vec4(texel.rgb, texel.a);
+@@ -110,12 +120,12 @@
+             colour = vec4(texel.rgb * base.rgb, texel.a * base.a);
+         }
+     }
+-    if ((push.mode & 16) != 0)
++    if (!bump && (push.mode & 16) != 0)
+         colour.rgb += offset_colour.rgb;
+ 
+     if(fog_enabled && fog_mode==0)
+         colour.rgb=mix(colour.rgb,fog.table_colour.rgb,fog_coefficient(inv_w));
+-    if(fog_enabled && fog_mode==1 && (push.mode&16)!=0)
++    if(fog_enabled && fog_mode==1 && (push.mode&16)!=0 && !bump)
+         colour.rgb=mix(colour.rgb,fog.vertex_colour.rgb,clamp(offset_colour.a,0.0,1.0));
+ 
+     // Punch-through polygons are opaque geometry with holes in it: the hardware keeps or discards
+--- a/vendor/dream-recomp/render/src/display_list.cpp
++++ b/vendor/dream-recomp/render/src/display_list.cpp
+@@ -433,7 +433,27 @@
+ // followed by several strips, each ended by the end-of-strip flag on its last vertex.
+ void DisplayList::end_strip() {
+     if (current_.count >= 3 && list_ < kListCount) {
+-        frame_.lists[list_].push_back(current_);
++        if (pcw_texture(current_.pcw) && ((current_.tcw >> 27) & 7u) == 4u) {
++            // Bump parameters are stored in the final vertex of each triangle.
++            // Expand strips without changing winding; constant coefficients survive
++            // the renderer's perspective interpolation. Other polygons are untouched.
++            const std::vector<Vertex> strip(frame_.vertices.begin() + current_.first,
++                                            frame_.vertices.end());
++            frame_.vertices.resize(current_.first);
++            for (u32 i = 2; i < strip.size(); ++i) {
++                Polygon triangle = current_;
++                triangle.first = static_cast<u32>(frame_.vertices.size());
++                triangle.count = 3;
++                Vertex a = strip[i - 2], b = strip[i - 1], c = strip[i];
++                if (i & 1u) std::swap(a, b);
++                a.offset = b.offset = c.offset;
++                if (!(current_.pcw & 2u)) a.base = b.base = c.base;
++                frame_.vertices.insert(frame_.vertices.end(), {a,b,c});
++                frame_.lists[list_].push_back(triangle);
++            }
++        } else {
++            frame_.lists[list_].push_back(current_);
++        }
+         ++frame_.strips;
+     }
+     current_.count = 0;
+--- a/vendor/dream-recomp/render/src/pixel_sort_probe.cpp
++++ b/vendor/dream-recomp/render/src/pixel_sort_probe.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstdint>
++#include <array>
+ using namespace dream::render;
+ using namespace dream::render::vk;
+ constexpr unsigned W=64,H=48;
+@@ -82,5 +83,24 @@
+         if(!off.render(renderer,f,geom))return 11;
+         ok &= colour(off,10,14,128,0,0,"shadow: disabled comparison");
+     }
++    // Uniform S=255,R=0: sin(S*pi/2)=1, cos(S*pi/2)=0. K2=128 gives
++    // half alpha. Black bump overlay should darken white, not paint it purple.
++    std::array<std::uint8_t,128> bump_vram{};
++    for (unsigned i=0;i<bump_vram.size();i+=2) bump_vram[i+1]=0xff;
++    renderer.set_memory(bump_vram.data(),bump_vram.size(),nullptr,PaletteFormat::Argb1555);
++    geom.shadows_enabled=false;
++    auto bump_quad=[&](ListType list, std::uint32_t base, std::uint32_t coeff) {
++        quad(f,list,0,0,W,H,.8f,.8f,base);
++        auto& p=f.lists[static_cast<unsigned>(list)].back();
++        p.pcw=0xcu; p.tcw=4u<<27;
++        p.tsp|=(3u<<6)|(1u<<19)|(2u<<22); // ignore-alpha must not affect bump alpha
++        for(unsigned j=p.first;j<p.first+p.count;++j) f.vertices[j].offset=coeff;
++    };
++    for (auto sort:{RegionSort::Auto,RegionSort::PreSort}) {
++        geom.sort_mode=sort;f.clear();quad(f,ListType::Opaque,0,0,W,H,.5f,.5f,0xffffffff);
++        bump_quad(ListType::Translucent,0xff000000,0x00800000);
++        if(!off.render(renderer,f,geom))return 12;
++        ok &= colour(off,8,12,127,127,127,sort==RegionSort::Auto?"bump: OIT alpha":"bump: legacy alpha");
++    }
+     std::printf("Pixel sort GPU probe: %s\n",ok?"PASS":"FAIL");return ok?0:1;
+ }
+--- a/vendor/dream-recomp/render/src/texture.cpp
++++ b/vendor/dream-recomp/render/src/texture.cpp
+@@ -232,10 +232,10 @@
+             return unpack_565(p);
+         case PixelFormat::Argb4444:
+             return unpack_4444(p);
+-        // A bump map stores a normal as two angles. Until lighting uses it, showing it as a flat
+-        // mid-grey is honest: it is not colour data and interpreting it as colour looks wrong.
++        // PVR bump maps store S and R as two bytes. Preserve all four nibbles
++        // for the shader, including during bilinear filtering (ARGB4444 layout).
+         case PixelFormat::BumpMap:
+-            return pack_rgba(128, 128, 255, 255);
++            return unpack_4444(p);
+         default:
+             return 0;
+     }
+--- a/vendor/dream-recomp/render/src/vk/renderer.cpp
++++ b/vendor/dream-recomp/render/src/vk/renderer.cpp
+@@ -582,6 +582,8 @@
+             push.mode = static_cast<std::int32_t>(tsp_shading_instruction(p.tsp)) | 4;
+             if (tsp_ignore_texture_alpha(p.tsp))
+                 push.mode |= 8;
++            if (((p.tcw >> 27) & 7u) == 4u)
++                push.mode |= 2048; // bump map: offset colour is K1,K2,K3,Q
+             ++textured_polygons;
+             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0,
+                                     nullptr);

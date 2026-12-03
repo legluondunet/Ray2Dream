@@ -1,0 +1,89 @@
+--- a/patches/split_generated.py
++++ b/patches/split_generated.py
+@@ -4,6 +4,24 @@
+ import re
+ from pathlib import Path
+ 
++def instrument_engine_flow(part, western):
++    if not western:
++        return part
++    import re
++    # Match exact labels in the verified western engine dispatcher; fail if output changes.
++    if part.startswith('// fn_0c010940: guest '):
++        part=part.replace('    [[maybe_unused]] const std::uint32_t entry_pr = c.pr;', '    dream::sh4::ray2dream_engine_flow(c, m, 0x0c010940u, resume_pc);\n    [[maybe_unused]] const std::uint32_t entry_pr = c.pr;',1)
++        for addr in ('010948','010962','010964','010968','01096e','010974','01097a','010980','010986'):
++            pattern=r'(?m)^L_0c'+addr+r':;?$'
++            part,n=re.subn(pattern,lambda m:m.group(0)+'\n    dream::sh4::ray2dream_engine_flow(c, m, 0x0c'+addr+'u, 0);',part)
++            if n!=1: raise ValueError('engine flow label '+addr+' missing or ambiguous')
++    elif part.startswith('// fn_0c0135b6: guest '):
++        for addr in ('0135b6','013752'):
++            pattern=r'(?m)^L_0c'+addr+r':;?$'
++            part,n=re.subn(pattern,lambda m:m.group(0)+'\n    dream::sh4::ray2dream_engine_flow(c, m, 0x0c'+addr+'u, 0);',part)
++            if n!=1: raise ValueError('engine flow label '+addr+' missing or ambiguous')
++    return part
++
+ def split(src, count):
+     s = src.read_text(encoding='utf-8')
+     markers = list(re.finditer(r'^// fn_[0-9a-f]+: guest ', s, re.M))
+@@ -28,8 +46,18 @@
+         j = min(count-1, used * count // total)
+         blocks[j].append(part); used += len(part)
+     for j, block in enumerate(blocks):
+-        src.with_name(f'{src.stem}_part_{j}.cpp').write_text(header + ''.join(block) + footer, encoding='utf-8')
+-    src.with_name(f'{src.stem}_registry.cpp').write_text(header+s[tail:], encoding='utf-8')
++        content = ''.join(instrument_engine_flow(part, src.stem == 'ray2dream_usa') for part in block)
++        h = header
++        if 'dream::sh4::ray2dream_engine_flow(c, m,' in content:
++            h = h.replace('namespace dream::gen {', 'namespace dream::sh4 { void ray2dream_engine_flow(Ctx&, ::dream::Memory&, std::uint32_t, std::uint32_t); }\nnamespace dream::gen {', 1)
++        out = src.with_name(f'{src.stem}_part_{j}.cpp')
++        data = h + content + footer
++        if not out.exists() or out.read_text(encoding='utf-8') != data:
++            out.write_text(data, encoding='utf-8')
++    out = src.with_name(f'{src.stem}_registry.cpp')
++    data = header+s[tail:]
++    if not out.exists() or out.read_text(encoding='utf-8') != data:
++        out.write_text(data, encoding='utf-8')
+ 
+ if __name__ == '__main__':
+     p=argparse.ArgumentParser(); p.add_argument('source',type=Path);p.add_argument('count',type=int);a=p.parse_args();split(a.source,a.count)
+--- a/vendor/dream-recomp/runtime/src/sh4/abi_bare.cpp
++++ b/vendor/dream-recomp/runtime/src/sh4/abi_bare.cpp
+@@ -220,7 +220,29 @@
+ }
+ }  // namespace
+ 
+-void nonlocal_return(Ctx& c, ::dream::Memory&, std::uint32_t pc) {
++// Bounded diagnostics of the western engine dispatcher; no guest state changes.
++namespace {
++struct FlowEvent {
++    std::uint64_t cycles;
++    std::uint32_t site,aux,pc,pr,sp,r0,r4,r14,mode,sr;
++};
++FlowEvent flow_ring[64]{};
++std::uint64_t flow_count=0;
++bool flow_enabled() { static const bool enabled=std::getenv("RAY2DREAM_TRACE_CONTROL")!=nullptr; return enabled; }
++}
++void ray2dream_engine_flow(Ctx& c, ::dream::Memory& m, std::uint32_t site, std::uint32_t aux) {
++    if (!flow_enabled()) return;
++    const auto mode=m.read8(0x8c123b08u);
++    flow_ring[flow_count++%64]={c.cycles,site,aux,c.pc,c.pr,c.r[15],c.r[0],c.r[4],c.r[14],mode,read_sr(c)};
++    if(site!=0x0c013752u) return;
++    const auto begin=flow_count>64?flow_count-64:0;
++    std::fprintf(stderr,"Ray2Dream engine control history (%llu events, mode %u)\n",(unsigned long long)flow_count,(unsigned)mode);
++    for(auto i=begin;i<flow_count;++i){const auto& e=flow_ring[i%64];
++        std::fprintf(stderr,"  flow cycles=%llu site=%08x aux=%08x PC=%08x PR=%08x SP=%08x R0=%08x R4=%08x R14=%08x mode=%u SR=%08x\n",(unsigned long long)e.cycles,e.site,e.aux,e.pc,e.pr,e.sp,e.r0,e.r4,e.r14,e.mode,e.sr);}
++}
++
++void nonlocal_return(Ctx& c, ::dream::Memory& m, std::uint32_t pc) {
++    if (flow_enabled()) ray2dream_engine_flow(c,m,0xffffff01u,pc);
+     if (trace_nonlocal())
+         std::fprintf(stderr, "nonlocal: rts from pc 0x%08x to 0x%08x (r15 0x%08x)\n", c.pc, pc,
+                      c.r[15]);
+@@ -237,6 +259,7 @@
+ }
+ 
+ void resume_at(Ctx& c, ::dream::Memory& m, std::uint32_t pc) {
++    if (flow_enabled()) ray2dream_engine_flow(c,m,0xffffff02u,pc);
+     if (trace_nonlocal()) {
+         const FunctionEntry* e = find_containing(pc, &m);
+         std::fprintf(stderr, "resume: 0x%08x -> %s 0x%08x (pr 0x%08x r15 0x%08x)\n", pc,

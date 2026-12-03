@@ -1,0 +1,30 @@
+--- a/vendor/dream-recomp/render/shaders/geometry.frag
++++ b/vendor/dream-recomp/render/shaders/geometry.frag
+@@ -57,6 +57,12 @@
+         bool parity=false;
+         for(int i=int(m.x);i<int(m.x+m.y);++i) {
+             vec3 a=fog.shadow_triangles[3*i].xyz,b=fog.shadow_triangles[3*i+1].xyz,c=fog.shadow_triangles[3*i+2].xyz;
++            // Reject triangles whose screen-space bounds cannot cover this fragment.
++            // A one-guest-pixel guard keeps borderline floating-point cases on the
++            // original edge-test path. No change to parity, depth or winding.
++            vec2 lo=min(a.xy,min(b.xy,c.xy))-vec2(1.0);
++            vec2 hi=max(a.xy,max(b.xy,c.xy))+vec2(1.0);
++            if(any(lessThan(p,lo)) || any(greaterThan(p,hi)))continue;
+             float area=shadow_edge(a,b,c.xy); if(area==0.0)continue;
+             if(area<0.0){vec3 q=b;b=c;c=q;area=-area;}
+             float ea=shadow_edge(b,c,p),eb=shadow_edge(c,a,p),ec=shadow_edge(a,b,p);
+--- a/vendor/dream-recomp/render/shaders/geometry_oit.frag
++++ b/vendor/dream-recomp/render/shaders/geometry_oit.frag
+@@ -64,6 +64,12 @@
+         bool parity=false;
+         for(int i=int(m.x);i<int(m.x+m.y);++i) {
+             vec3 a=fog.shadow_triangles[3*i].xyz,b=fog.shadow_triangles[3*i+1].xyz,c=fog.shadow_triangles[3*i+2].xyz;
++            // Reject triangles whose screen-space bounds cannot cover this fragment.
++            // A one-guest-pixel guard keeps borderline floating-point cases on the
++            // original edge-test path. No change to parity, depth or winding.
++            vec2 lo=min(a.xy,min(b.xy,c.xy))-vec2(1.0);
++            vec2 hi=max(a.xy,max(b.xy,c.xy))+vec2(1.0);
++            if(any(lessThan(p,lo)) || any(greaterThan(p,hi)))continue;
+             float area=shadow_edge(a,b,c.xy); if(area==0.0)continue;
+             if(area<0.0){vec3 q=b;b=c;c=q;area=-area;}
+             float ea=shadow_edge(b,c,p),eb=shadow_edge(c,a,p),ec=shadow_edge(a,b,p);

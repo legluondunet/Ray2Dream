@@ -1,0 +1,222 @@
+--- a/render/include/dream/render/vk/window.h
++++ b/render/include/dream/render/vk/window.h
+@@ -68,6 +68,11 @@
+     // Opens the window and creates the context, surface and swapchain. False on failure with
+     // error() set; a machine with no display is an ordinary failure, not an exception.
+     bool create(const char* title, int width, int height, bool want_validation);
++    // SDL desktop fullscreen, never request an exclusive display mode.
++    void set_desktop_fullscreen(bool enabled) noexcept { start_fullscreen_=enabled; }
++    bool minimized() const noexcept;
++    bool desktop_fullscreen() const noexcept;
++    bool toggle_desktop_fullscreen();
+     void destroy();
+ 
+     // Acquires the next image. Returns false when the swapchain needs rebuilding (a resize), in
+@@ -163,6 +168,8 @@
+     bool held_[static_cast<unsigned>(Control::Count)]{};
+     bool pressed_[static_cast<unsigned>(Control::Count)]{};
+     bool running_ = true;
++    bool start_fullscreen_ = false;
++    bool rebuild_after_present_ = false;
+     std::uint64_t redraw_epoch_=0;
+     PresentTiming present_timing_;
+     std::string error_;
+--- a/render/src/vk/window.cpp
++++ b/render/src/vk/window.cpp
+@@ -62,6 +62,8 @@
+         return false;
+     }
+ 
++    if (start_fullscreen_ && !toggle_desktop_fullscreen())
++        std::fprintf(stderr, "Ray2Dream: desktop fullscreen unavailable; using windowed mode\n");
+     std::uint32_t ext_count = 0;
+     const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
+     std::vector<const char*> extensions(sdl_exts, sdl_exts + ext_count);
+@@ -98,7 +100,6 @@
+ 
+     fences_.resize(kFramesInFlight);
+     acquired_.resize(kFramesInFlight);
+-    rendered_.resize(kFramesInFlight);
+     for (std::uint32_t i = 0; i < kFramesInFlight; ++i) {
+         VkFenceCreateInfo fci{};
+         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+@@ -107,7 +108,6 @@
+         VkSemaphoreCreateInfo sci{};
+         sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+         vkCreateSemaphore(ctx_.device(), &sci, nullptr, &acquired_[i]);
+-        vkCreateSemaphore(ctx_.device(), &sci, nullptr, &rendered_[i]);
+     }
+     // Whatever is already plugged in, plus the default bindings, so a pad works on a first run
+     // with no configuration file and no visit to any UI.
+@@ -196,6 +196,18 @@
+     images_.resize(count);
+     vkGetSwapchainImagesKHR(ctx_.device(), swapchain_, &count, images_.data());
+ 
++    // Present-wait semaphores belong to acquired swapchain images, not frame
++    // slots: a graphics fence does not guarantee presentation has consumed one.
++    rendered_.assign(count, VK_NULL_HANDLE);
++    VkSemaphoreCreateInfo present_sci{};
++    present_sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++    for (auto& semaphore : rendered_) {
++        if (vkCreateSemaphore(ctx_.device(), &present_sci, nullptr, &semaphore) != VK_SUCCESS) {
++            error_ = "could not create swapchain present semaphore";
++            return false;
++        }
++    }
++    rebuild_after_present_=false;
+     // Colour and depth. The renderer writes depth from the fragment shader (the hardware's depth
+     // is 1/w), so a depth attachment is needed even for opaque geometry.
+     depth_format_ = pick_depth_format(ctx_.physical_device());
+@@ -282,6 +294,9 @@
+     vkDeviceWaitIdle(ctx_.device());
+     for (VkFramebuffer f : framebuffers_) vkDestroyFramebuffer(ctx_.device(), f, nullptr);
+     for (VkImageView v : views_) vkDestroyImageView(ctx_.device(), v, nullptr);
++    for (VkSemaphore semaphore : rendered_)
++        if (semaphore) vkDestroySemaphore(ctx_.device(), semaphore, nullptr);
++    rendered_.clear();
+     framebuffers_.clear();
+     views_.clear();
+     images_.clear();
+@@ -374,6 +389,30 @@
+     return true;
+ }
+ 
++bool Window::minimized() const noexcept {
++    return window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED);
++}
++bool Window::desktop_fullscreen() const noexcept {
++    return window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
++}
++bool Window::toggle_desktop_fullscreen() {
++    if (!window_) return false;
++    const bool enter = !desktop_fullscreen();
++    // A null fullscreen mode selects desktop fullscreen, not an exclusive mode.
++    if ((enter && !SDL_SetWindowFullscreenMode(window_, nullptr)) ||
++        !SDL_SetWindowFullscreen(window_, enter)) {
++        std::fprintf(stderr, "Ray2Dream fullscreen: %s\n", SDL_GetError());
++        return false;
++    }
++    // On compositors which acknowledge asynchronously, window events also
++    // invalidate the presentation gate and trigger swapchain recreation.
++    if (!SDL_SyncWindow(window_))
++        std::fprintf(stderr, "Ray2Dream fullscreen sync: %s\n", SDL_GetError());
++    ++redraw_epoch_;
++    std::printf("Ray2Dream display: %s\n", desktop_fullscreen()?"desktop fullscreen":"windowed");
++    return true;
++}
++
+ bool Window::poll() {
+     // A capture consumes the physical input that ends it, so the key being bound does not also
+     // reach the game on the same frame.
+@@ -400,6 +439,10 @@
+                 }
+                 break;
+             case SDL_EVENT_KEY_DOWN:
++                if (ev.key.key == SDLK_F9) {
++                    if (!ev.key.repeat && !capturing_) toggle_desktop_fullscreen();
++                    break;
++                }
+                 if (capturing_ && !captured_this_poll) {
+                     captured_this_poll = true;
+                     captured_ = true;
+@@ -553,9 +596,12 @@
+     const VkResult r = vkAcquireNextImageKHR(ctx_.device(), swapchain_, UINT64_MAX,
+                                              acquired_[frame_], VK_NULL_HANDLE, &image_index);
+     present_timing_.acquire+=elapsed_since(mark);
+-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
+-        return false;
+-    if (r != VK_SUCCESS) {
++    if (r == VK_ERROR_OUT_OF_DATE_KHR)
++        return false;
++    // SUBOPTIMAL still acquired an image and signalled the acquire semaphore.
++    // Consume it with a normal submission before rebuilding.
++    rebuild_after_present_ = r == VK_SUBOPTIMAL_KHR;
++    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+         error_ = "vkAcquireNextImageKHR failed";
+         return false;
+     }
+@@ -581,7 +627,7 @@
+     si.commandBufferCount = 1;
+     si.pCommandBuffers = &cmd;
+     si.signalSemaphoreCount = 1;
+-    si.pSignalSemaphores = &rendered_[frame_];
++    si.pSignalSemaphores = &rendered_[image_index];
+     auto mark=PresentClock::now();
+     vkQueueSubmit(ctx_.queue(), 1, &si, fences_[frame_]);
+     present_timing_.submit+=elapsed_since(mark);
+@@ -590,7 +636,7 @@
+     VkPresentInfoKHR pi{};
+     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+     pi.waitSemaphoreCount = 1;
+-    pi.pWaitSemaphores = &rendered_[frame_];
++    pi.pWaitSemaphores = &rendered_[image_index];
+     pi.swapchainCount = 1;
+     pi.pSwapchains = &swapchain_;
+     pi.pImageIndices = &image_index;
+@@ -600,7 +646,7 @@
+     ++present_timing_.presents;
+     last_presented_ = image_index;
+     frame_ = (frame_ + 1) % kFramesInFlight;
+-    return r == VK_SUCCESS;
++    return r == VK_SUCCESS && !rebuild_after_present_;
+ }
+ 
+ bool Window::read_pixels(std::vector<std::uint8_t>& out, std::uint32_t& width,
+@@ -679,7 +725,6 @@
+         destroy_swapchain();
+         for (VkFence f : fences_) vkDestroyFence(ctx_.device(), f, nullptr);
+         for (VkSemaphore s : acquired_) vkDestroySemaphore(ctx_.device(), s, nullptr);
+-        for (VkSemaphore s : rendered_) vkDestroySemaphore(ctx_.device(), s, nullptr);
+         fences_.clear();
+         acquired_.clear();
+         rendered_.clear();
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -271,6 +271,10 @@
+         update_counter(guest_cycles);
+         pump_menu();
+         poll_wall+=std::chrono::duration<double>(std::chrono::steady_clock::now()-mark).count();
++        if (window.minimized()) {
++            presentation_gate.invalidate();
++            return true; // simulation/audio continue, without acquiring a hidden swapchain
++        }
+ 
+         dream::render::FramebufferInfo fb;
+         const bool described = dream::render::describe_framebuffer(pvr_.reg_block(), fb);
+@@ -1762,6 +1766,16 @@
+     if (window_mode) {
+         live = std::make_unique<Live>(sys.memory, pvr);
+         live->writeback = writeback;
++        bool desktop_fullscreen=std::getenv("RAY2DREAM_DESKTOP_FULLSCREEN")!=nullptr;
++#ifdef RAY2DREAM_DIRECT_BOOT
++        if (direct && argc==1) {
++            // Plain double-click is now the validated fast path, with no external launcher.
++            desktop_fullscreen=true;
++            live->coalesce_present=true;
++            live->gpu_present=true;
++        }
++#endif
++        live->window.set_desktop_fullscreen(desktop_fullscreen);
+         live->show_fps = start_with_fps;
+         live->shot_presented = shot_presented;
+         live->window.set_present_mode(present_mode);
+@@ -1771,6 +1785,9 @@
+         // down for a human, and a config without one still gets a window with a name on it.
+         if (!live->start(
+                 scale, validation,
++#ifdef RAY2DREAM_DIRECT_BOOT
++                direct ? std::string("Ray2Dream") :
++#endif
+                 cfg.title.empty() ? std::string("Dream Recomp") : cfg.title + " - Dream Recomp")) {
+             std::fprintf(stderr, "window: %s\n", live->error.c_str());
+             return 2;
+@@ -1779,7 +1796,8 @@
+         live->bindings_path =
+             bindings_file_set ? bindings_file : dream::render::vk::default_bindings_path();
+         live->load_bindings();
+-        std::printf("F1 (or a pad's select button) opens the controller bindings\n");
++        std::printf("Ray2Dream display startup: %s\n", live->window.desktop_fullscreen()?"desktop fullscreen":"windowed");
++        std::printf("F9 toggles desktop fullscreen; F1 (or a pad's select button) opens the controller bindings\n");
+         auto previous_render = std::move(pvr.on_render);
+         pvr.on_render = [&live, &sys, &render_wall_s, previous_render](const std::vector<std::uint32_t>& stream) {
+             if (previous_render)

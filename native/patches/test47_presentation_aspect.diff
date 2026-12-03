@@ -1,0 +1,166 @@
+--- /dev/null
++++ b/vendor/dream-recomp/render/include/dream/render/presentation_aspect.h
+@@ -0,0 +1,17 @@
++#pragma once
++#include <cstdint>
++
++namespace dream::render {
++struct PresentationScale { float x=1.0f, y=1.0f; };
++// Fit an image's intended display aspect (which may differ from its pixel aspect)
++// inside the drawable area. The source dimensions and sampling are not changed.
++constexpr PresentationScale fit_presentation(std::uint32_t src_w, std::uint32_t src_h,
++                                             std::uint32_t dst_w, std::uint32_t dst_h,
++                                             float display_aspect=0.0f) noexcept {
++    if (!src_w || !src_h || !dst_w || !dst_h) return {};
++    const float image = display_aspect>0.0f ? display_aspect : float(src_w)/float(src_h);
++    const float target = float(dst_w)/float(dst_h);
++    return target>image ? PresentationScale{image/target,1.0f}
++                        : PresentationScale{1.0f,target/image};
++}
++}
+--- a/vendor/dream-recomp/render/include/dream/render/vk/present.h
++++ b/vendor/dream-recomp/render/include/dream/render/vk/present.h
+@@ -51,7 +51,7 @@
+     bool upload_image(VkCommandBuffer cmd, VkImage source, std::uint32_t width, std::uint32_t height);
+     // Draws the uploaded image, fitted to `target`. Call inside the window's render pass. False
+     // when nothing has been uploaded yet, which leaves the cleared background showing.
+-    bool draw(VkCommandBuffer cmd, VkExtent2D target);
++    bool draw(VkCommandBuffer cmd, VkExtent2D target, float display_aspect = 0.0f);
+ 
+     // The sampler's own filter, which now only decides how a *magnified* image is stretched: the
+     // guest's pixels shown as pixels, or blurred between them. Minification no longer goes through
+--- a/vendor/dream-recomp/render/src/vk/present.cpp
++++ b/vendor/dream-recomp/render/src/vk/present.cpp
+@@ -1,3 +1,4 @@
++#include "dream/render/presentation_aspect.h"
+ // See present.h.
+ #include "dream/render/vk/present.h"
+ 
+@@ -370,18 +371,11 @@
+     uploaded_ = true;
+ }
+ 
+-bool Presenter::draw(VkCommandBuffer cmd, VkExtent2D target) {
++bool Presenter::draw(VkCommandBuffer cmd, VkExtent2D target, float display_aspect) {
+     if (!uploaded_ || !pipeline_ || target.width == 0 || target.height == 0)
+         return false;
+-    // Fit the guest's aspect ratio inside the window: shrink whichever axis has room to spare.
+-    const float image_aspect = static_cast<float>(width_) / static_cast<float>(height_);
+-    const float target_aspect =
+-        static_cast<float>(target.width) / static_cast<float>(target.height);
+-    PushConstants push{{1.0f, 1.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 1.0f}};
+-    if (target_aspect > image_aspect)
+-        push.scale[0] = image_aspect / target_aspect;
+-    else
+-        push.scale[1] = target_aspect / image_aspect;
++    const auto fit = dream::render::fit_presentation(width_, height_, target.width, target.height, display_aspect);
++    PushConstants push{{fit.x, fit.y}, {0.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 1.0f}};
+ 
+     // How many source pixels each drawn pixel covers. --scale draws the guest's 640x480 at a
+     // multiple of that and the window is usually smaller than the result, so this is normally
+--- a/vendor/dream-recomp/render/include/dream/render/vk/window.h
++++ b/vendor/dream-recomp/render/include/dream/render/vk/window.h
+@@ -48,7 +48,7 @@
+     ToggleFps,
+     Menu,
+     Back,
+-    SaveState, LoadState, NextSlot, PrevSlot, FastForward,
++    SaveState, LoadState, NextSlot, PrevSlot, FastForward, ToggleAspect,
+     Count
+ };
+ 
+--- a/vendor/dream-recomp/render/src/vk/window.cpp
++++ b/vendor/dream-recomp/render/src/vk/window.cpp
+@@ -26,7 +26,7 @@
+     SDL_SCANCODE_Z,      SDL_SCANCODE_X,    SDL_SCANCODE_A,    SDL_SCANCODE_S,
+     SDL_SCANCODE_RETURN, SDL_SCANCODE_Q,    SDL_SCANCODE_W,    SDL_SCANCODE_F12,
+     SDL_SCANCODE_F11,    SDL_SCANCODE_F10,  SDL_SCANCODE_F1,   SDL_SCANCODE_ESCAPE,
+-    SDL_SCANCODE_F5, SDL_SCANCODE_F8, SDL_SCANCODE_F6, SDL_SCANCODE_F7, SDL_SCANCODE_F4,
++    SDL_SCANCODE_F5, SDL_SCANCODE_F8, SDL_SCANCODE_F6, SDL_SCANCODE_F7, SDL_SCANCODE_F4, SDL_SCANCODE_F2,
+ };
+ 
+ // The same controls on a pad, so somebody rebinding a pad does not have to reach for the keyboard
+@@ -41,7 +41,7 @@
+     SDL_GAMEPAD_BUTTON_INVALID,    SDL_GAMEPAD_BUTTON_INVALID,   SDL_GAMEPAD_BUTTON_INVALID,
+     SDL_GAMEPAD_BUTTON_INVALID,    SDL_GAMEPAD_BUTTON_INVALID,   SDL_GAMEPAD_BUTTON_BACK,
+     SDL_GAMEPAD_BUTTON_EAST,
+-    SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,
++    SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,SDL_GAMEPAD_BUTTON_INVALID,
+ };
+ }  // namespace
+ 
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -377,6 +377,12 @@
+         auto mark=std::chrono::steady_clock::now();
+         if (!window.poll())
+             return false;
++        if (!menu.is_open() && window.pressed(dream::render::vk::Control::ToggleAspect)) {
++            widescreen_output = !widescreen_output;
++            presentation_gate.invalidate();
++            std::printf("Ray2Dream display aspect: %s (original game video setting must match), frame=%llu\n",
++                widescreen_output ? "16:9" : "original", static_cast<unsigned long long>(frame));
++        }
+         update_counter(guest_cycles);
+         pump_menu();
+         poll_wall+=std::chrono::duration<double>(std::chrono::steady_clock::now()-mark).count();
+@@ -496,7 +502,7 @@
+         const VkRect2D scissor{{0, 0}, window.extent()};
+         vkCmdSetViewport(cmd, 0, 1, &viewport);
+         vkCmdSetScissor(cmd, 0, 1, &scissor);
+-        presenter.draw(cmd, window.extent());
++        presenter.draw(cmd, window.extent(), widescreen_output && !menu.is_open() ? 16.0f/9.0f : 0.0f);
+         vkCmdEndRenderPass(cmd);
+         if (!window.end_frame(image)) {
+             presentation_gate.invalidate();
+@@ -916,6 +922,7 @@
+     // looks (frames actually presented per second of wall clock) and whether it is keeping up
+     // (guest time elapsed per second of wall clock, where 1.00x is the console's own pace).
+     bool show_fps = false;
++    bool widescreen_output = false;
+     // The binding screen (F1, or a pad's select button). The guest is stopped while it is up, so
+     // nobody rebinds a control mid-corner.
+     dream::render::InputMenu menu;
+@@ -1335,6 +1342,7 @@
+         "\n"
+         "Playing:\n"
+         "  --window               open a window and play; implies sound\n"
++        "  --display-aspect 4:3|16:9  presentation only; match original game setting (F2 toggles)\n"
+         "  --scale N              draw at N times the guest's 640x480 (1 to 4, default 1)\n"
+         "  --fps                  start with the on-screen frame-rate counter showing\n"
+         "  --present-mode M       vsync (default), mailbox or immediate. The default paces the\n"
+@@ -1472,6 +1480,7 @@
+     // --fps: start with the on-screen counter showing. F10 toggles it either way; this only
+     // decides where it starts, so a run nobody is sitting at still records the figure.
+     bool start_with_fps = false;
++    bool widescreen_output = false;
+     // --suggest-config FILE: the TOML this run earned, ready to paste into the game's config.
+     std::string suggest_config;
+     std::uint64_t screenshot_at = 0, capture_at = 0;
+@@ -1615,6 +1624,10 @@
+             const std::string slot=argv[++i];
+             if(slot.size()!=1 || slot[0]<'0' || slot[0]>'9') { std::fprintf(stderr,"--load-state needs a slot from 0 to 9\n"); return 2; }
+             state_slot=static_cast<unsigned>(slot[0]-'0');state_request=2;
++        } else if (!std::strcmp(argv[i], "--display-aspect") && i + 1 < argc) {
++            const std::string aspect = argv[++i];
++            if (aspect != "4:3" && aspect != "16:9") { std::fprintf(stderr,"--display-aspect must be 4:3 or 16:9\n"); return 2; }
++            widescreen_output = aspect == "16:9";
+         } else if (!std::strcmp(argv[i], "--scale") && i + 1 < argc)
+             scale = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 0));
+         else if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) {
+@@ -1965,6 +1978,7 @@
+ #endif
+         live->window.set_desktop_fullscreen(desktop_fullscreen);
+         live->show_fps = start_with_fps;
++        live->widescreen_output = widescreen_output;
+         live->shot_presented = shot_presented;
+         live->window.set_present_mode(present_mode);
+         live->screenshot_at = screenshot_at;
+@@ -1985,6 +1999,7 @@
+             bindings_file_set ? bindings_file : dream::render::vk::default_bindings_path();
+         live->load_bindings();
+         std::printf("Ray2Dream display startup: %s\n", live->window.desktop_fullscreen()?"desktop fullscreen":"windowed");
++        std::printf("Ray2Dream display aspect: %s (F2 toggles; match original video setting)\n", widescreen_output ? "16:9" : "original");
+         std::printf("F9 toggles desktop fullscreen; F1 (or a pad's select button) opens the controller bindings\n");
+         auto previous_render = std::move(pvr.on_render);
+         pvr.on_render = [&live, &sys, &pvr, &fast_forward, &render_wall_s, previous_render](const std::vector<std::uint32_t>& stream) {

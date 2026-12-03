@@ -1,0 +1,61 @@
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -94,6 +94,12 @@
+         std::fprintf(stderr,
+                      "    (no emitted frames on the stack; the fault is in the runtime "
+                      "or in interpreted code)\n");
++    // Translated units have hidden visibility, so backtrace_symbols may only give
++    // a module-relative offset. Preserve those offsets for offline symbolization.
++    if (std::getenv("RAY2DREAM_TRACE_FIRST_FAULT")) {
++        std::fprintf(stderr, "  native stack for offline symbolization:\n");
++        for (int i=0;i<n;++i) std::fprintf(stderr,"    frame %d: %s\n",i,names[i]);
++    }
+     std::free(names);
+ #else
+     std::fprintf(stderr, "  guest call chain: not available on this platform\n");
+@@ -1830,7 +1836,8 @@
+     // which is what makes the cause reachable rather than the 220-millionth symptom.
+     const bool stop_on_unmapped = std::getenv("DREAM_STOP_ON_UNMAPPED") != nullptr;
+     bool unmapped_reported = false;
+-    if (stop_on_unmapped) {
++    const bool trace_first_fault = std::getenv("RAY2DREAM_TRACE_FIRST_FAULT") != nullptr;
++    if (stop_on_unmapped || trace_first_fault) {
+         sys.memory.on_unmapped = [&](std::uint32_t addr, unsigned size, bool write) {
+             if (unmapped_reported)
+                 return;
+@@ -1844,8 +1851,23 @@
+                 std::fprintf(stderr, "  r%-2u %08x  r%-2u %08x  r%-2u %08x  r%-2u %08x\n", i,
+                              sys.ctx.r[i], i + 1, sys.ctx.r[i + 1], i + 2, sys.ctx.r[i + 2], i + 3,
+                              sys.ctx.r[i + 3]);
++            std::fprintf(stderr, "  SR=%08x FPSCR=%08x SPC=%08x SSR=%08x VBR=%08x cycles=%llu\n",
++                         dream::sh4::read_sr(sys.ctx), sys.ctx.fpscr, sys.ctx.spc, sys.ctx.ssr,
++                         sys.ctx.vbr, static_cast<unsigned long long>(sys.ctx.cycles));
+             print_guest_backtrace();
+-            throw StopRun{"first unmapped memory access"};
++            const auto sp = sys.ctx.r[15];
++            // Inspect raw main RAM only, without invoking memory/device callbacks.
++            if ((sp & 0x1c000000u) == 0x0c000000u) {
++                for (unsigned i=0; i<128; i+=4) {
++                    const auto address=sp+i;
++                    const auto offset=address & (dream::mem::DcMemory::kRamSize-1);
++                    if (offset > dream::mem::DcMemory::kRamSize-4) break;
++                    std::uint32_t word;
++                    std::memcpy(&word, sys.memory.ram()+offset, sizeof(word));
++                    std::fprintf(stderr,"  fault stack %08x: %08x\n",address,word);
++                }
++            }
++            if (stop_on_unmapped) throw StopRun{"first unmapped memory access"};
+         };
+     }
+     // --write-hash: one line per frame, so two runs can be lined up against each other. The first
+@@ -1984,6 +2006,10 @@
+                 static std::array<bool,11> seen{};
+                 const auto idx=(phys-0x005f6910u)/4;
+                 if(seen[idx]&&last[idx]==v)return;
++                if (phys==0x005f6930u && seen[idx] && last[idx]!=0 && v==0 && trace_first_fault) {
++                    std::fprintf(stderr,"Ray2Dream IRQ level 6 mask disabled: previous=%08x frame=%llu SR=%08x\n",last[idx],static_cast<unsigned long long>(sys.spg.frames()),dream::sh4::read_sr(sys.ctx));
++                    print_guest_backtrace();
++                }
+                 seen[idx]=true;last[idx]=v;
+             }
+             if(phys==0x005f8008u || (phys>=0x005f6910u&&phys<=0x005f6938u)) {

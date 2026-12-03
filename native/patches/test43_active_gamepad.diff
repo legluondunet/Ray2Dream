@@ -1,0 +1,210 @@
+--- a/vendor/dream-recomp/render/include/dream/render/vk/window.h
++++ b/vendor/dream-recomp/render/include/dream/render/vk/window.h
+@@ -2,7 +2,9 @@
+ // renderer, and the probe draws a triangle to prove the stack works on this machine.
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
++#include <unordered_map>
+ #include <string>
+ #include <vector>
+ 
+@@ -196,6 +198,12 @@
+     std::vector<SDL_Gamepad*> pads_;
+     std::vector<std::string> devices_;
+     void refresh_devices();
++    void select_gamepad(std::uint32_t id);
++    SDL_Gamepad* active_gamepad() const noexcept;
++    std::uint32_t active_pad_id_ = 0;
++    std::unordered_map<std::uint32_t, std::array<int, 6>> pad_axes_;
++    unsigned input_trace_lines_ = 0;
++    bool trace_input_ = false;
+     VkPresentModeKHR choose_present_mode() const;
+ 
+     bool capturing_ = false, captured_ = false, capture_cancelled_ = false;
+--- a/vendor/dream-recomp/render/src/vk/window.cpp
++++ b/vendor/dream-recomp/render/src/vk/window.cpp
+@@ -5,6 +5,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ #include <SDL3/SDL.h>
+ #include <SDL3/SDL_vulkan.h>
+@@ -318,7 +319,28 @@
+     return create_swapchain();
+ }
+ 
++SDL_Gamepad* Window::active_gamepad() const noexcept {
++    for (SDL_Gamepad* g : pads_)
++        if (g && SDL_GetGamepadID(g) == active_pad_id_) return g;
++    return nullptr;
++}
++
++void Window::select_gamepad(std::uint32_t id) {
++    if (active_pad_id_ == id) return;
++    for (SDL_Gamepad* g : pads_) {
++        if (!g || SDL_GetGamepadID(g) != id) continue;
++        active_pad_id_ = id;
++        std::fill(std::begin(ramp_), std::end(ramp_), 0.0f);
++        if (trace_input_)
++            std::fprintf(stderr, "Ray2Dream input: active id=%u name=%s\n", id,
++                         SDL_GetGamepadName(g) ? SDL_GetGamepadName(g) : "unknown");
++        return;
++    }
++}
++
+ void Window::refresh_devices() {
++    trace_input_ = std::getenv("RAY2DREAM_TRACE_GAMEPAD") != nullptr;
++    pad_axes_.clear();
+     for (SDL_Gamepad* g : pads_)
+         if (g)
+             SDL_CloseGamepad(g);
+@@ -332,9 +354,26 @@
+                 pads_.push_back(g);
+                 const char* name = SDL_GetGamepadName(g);
+                 devices_.push_back(name && *name ? name : "GAMEPAD");
++                auto& axes = pad_axes_[ids[i]];
++                for (unsigned a = 0; a < axes.size(); ++a)
++                    axes[a] = SDL_GetGamepadAxis(g, static_cast<SDL_GamepadAxis>(a));
++                if (trace_input_) {
++                    char* mapping = SDL_GetGamepadMapping(g);
++                    const char* type = SDL_GetGamepadStringForType(SDL_GetGamepadType(g));
++                    std::fprintf(stderr, "Ray2Dream input: device id=%u name=%s type=%s vid=%04x pid=%04x LT=%d RT=%d mapping=%s\n",
++                        ids[i], name ? name : "unknown", type ? type : "unknown",
++                        unsigned(SDL_GetGamepadVendor(g)), unsigned(SDL_GetGamepadProduct(g)),
++                        SDL_GamepadHasAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
++                        SDL_GamepadHasAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), mapping ? mapping : "none");
++                    SDL_free(mapping);
++                }
+             }
+         }
+         SDL_free(ids);
++    }
++    if (!active_gamepad()) {
++        active_pad_id_ = 0;
++        if (!pads_.empty()) select_gamepad(SDL_GetGamepadID(pads_.front()));
+     }
+ }
+ 
+@@ -372,6 +411,12 @@
+         movement_dpad_[i] = name ? static_cast<int>(SDL_GetGamepadButtonFromString(name))
+                                  : static_cast<int>(SDL_GAMEPAD_BUTTON_INVALID);
+     }
++    if (trace_input_) {
++        std::fprintf(stderr, "Ray2Dream input: deadzone=%d trigger_ramp=%d\n", b.deadzone_percent, b.trigger_ramp);
++        for (unsigned i=0; i<kPadControlCount; ++i)
++            std::fprintf(stderr, "Ray2Dream input: binding %s=%s resolved=%d\n",
++                pad_control_key(static_cast<PadControl>(i)), b.gamepad.b[i].text().c_str(), gpad_[i].code);
++    }
+     SDL_ClearError();
+ }
+ 
+@@ -435,6 +480,7 @@
+                 break;
+             case SDL_EVENT_GAMEPAD_ADDED:
+             case SDL_EVENT_GAMEPAD_REMOVED:
++            case SDL_EVENT_GAMEPAD_REMAPPED:
+                 // Hot-plug: rebuild the list and drop every held state. A pad yanked mid-race must
+                 // release the accelerator rather than leave it held at its last value.
+                 refresh_devices();
+@@ -465,7 +511,16 @@
+                     running_ = false;
+                 }
+                 break;
++            case SDL_EVENT_GAMEPAD_BUTTON_UP:
+             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
++                if (trace_input_ && input_trace_lines_ < 8000) {
++                    const char* name = SDL_GetGamepadStringForButton(static_cast<SDL_GamepadButton>(ev.gbutton.button));
++                    std::fprintf(stderr, "Ray2Dream input: event id=%u button=%s down=%d\n", ev.gbutton.which,
++                        name ? name : "unknown", ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
++                    ++input_trace_lines_;
++                }
++                if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_UP) break;
++                select_gamepad(ev.gbutton.which);
+                 if (capturing_ && !captured_this_poll) {
+                     if (const char* n = SDL_GetGamepadStringForButton(
+                             static_cast<SDL_GamepadButton>(ev.gbutton.button));
+@@ -477,7 +532,24 @@
+                     }
+                 }
+                 break;
+-            case SDL_EVENT_GAMEPAD_AXIS_MOTION:
++            case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
++                auto it = pad_axes_.find(ev.gaxis.which);
++                if (it != pad_axes_.end() && ev.gaxis.axis < it->second.size()) {
++                    int& prev = it->second[ev.gaxis.axis];
++                    const int value = ev.gaxis.value;
++                    // A fresh intentional stick or trigger movement can claim the one guest pad.
++                    // Idle drift, releases and continuing movement on another device cannot steal it.
++                    if (std::abs(prev) < 16000 && std::abs(value) >= 16000)
++                        select_gamepad(ev.gaxis.which);
++                    auto bucket = [](int v) { return std::abs(v) < 1500 ? 0 : (v < 0 ? -1 : 1) * (1 + std::abs(v)/4096); };
++                    if (trace_input_ && input_trace_lines_ < 8000 && bucket(prev) != bucket(value)) {
++                        const char* name = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(ev.gaxis.axis));
++                        std::fprintf(stderr, "Ray2Dream input: event id=%u axis=%s value=%d\n", ev.gaxis.which,
++                            name ? name : "unknown", value);
++                        ++input_trace_lines_;
++                    }
++                    prev = value;
++                }
+                 // Well past any plausible dead zone, so resting drift never binds an axis by
+                 // itself while the user is thinking about which button to press.
+                 if (capturing_ && !captured_this_poll && std::abs(ev.gaxis.value) > 20000) {
+@@ -491,6 +563,7 @@
+                     }
+                 }
+                 break;
++            }
+             default:
+                 break;
+         }
+@@ -503,9 +576,8 @@
+         const bool was = held_[i];
+         bool now = keys && keys[kScancodes[i]];
+         if (kNavButtons[i] != SDL_GAMEPAD_BUTTON_INVALID)
+-            for (SDL_Gamepad* g : pads_)
+-                if (g && SDL_GetGamepadButton(g, kNavButtons[i]))
+-                    now = true;
++            if (SDL_Gamepad* g = active_gamepad(); g && SDL_GetGamepadButton(g, kNavButtons[i]))
++                now = true;
+         held_[i] = now;
+         pressed_[i] = now && !was;
+     }
+@@ -528,9 +600,7 @@
+         if (!capturing_) {
+             if (keys && key_[i].source == BindSource::Key && keys[key_[i].code])
+                 digital_on = true;
+-            for (SDL_Gamepad* g : pads_) {
+-                if (!g)
+-                    continue;
++            if (SDL_Gamepad* g = active_gamepad()) {
+                 if (movement_dpad_[i] != SDL_GAMEPAD_BUTTON_INVALID &&
+                     SDL_GetGamepadButton(g, static_cast<SDL_GamepadButton>(movement_dpad_[i])))
+                     digital_on = true;
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -561,6 +561,21 @@
+                                             window.pad_value(PadControl::StickDown));
+         pad.ltrigger = dream::maple::trigger_byte(window.pad_value(PadControl::LeftTrigger));
+         pad.rtrigger = dream::maple::trigger_byte(window.pad_value(PadControl::RightTrigger));
++        // Bounded, quantized trace of what the guest actually sees, not just SDL events.
++        static const bool trace = std::getenv("RAY2DREAM_TRACE_GAMEPAD") != nullptr;
++        if (trace) {
++            static unsigned lines = 0;
++            static std::array<int, 5> last = {-1,-1,-1,-1,-1};
++            auto bucket = [](unsigned v) { return v == 0 ? 0 : v == 255 ? 17 : 1 + int(v/16); };
++            const std::array<int,5> now = {pad.buttons,bucket(pad.joy_x),bucket(pad.joy_y),bucket(pad.ltrigger),bucket(pad.rtrigger)};
++            if (now != last && lines < 8000) {
++                std::fprintf(stderr,"Ray2Dream input: guest buttons=%04x A=%d B=%d stick=%u,%u LT=%u RT=%u\n",
++                    unsigned(pad.buttons), !(pad.buttons & dream::maple::kA), !(pad.buttons & dream::maple::kB),
++                    unsigned(pad.joy_x),unsigned(pad.joy_y),unsigned(pad.ltrigger),unsigned(pad.rtrigger));
++                ++lines;
++                last = now;
++            }
++        }
+     }
+ 
+     // --- the binding screen --------------------------------------------------------------------

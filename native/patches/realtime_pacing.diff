@@ -1,0 +1,115 @@
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -1191,6 +1191,7 @@
+ 
+ #ifdef RAY2DREAM_MULTI_REGION
+ #include <string_view>
++#include "realtime_pacer.hpp"
+ #ifdef RAY2DREAM_DIRECT_BOOT
+ #include "direct_boot.hpp"
+ #endif
+@@ -1718,6 +1719,8 @@
+     // headless run uses. Both hooks may already be taken (--dump-ta captures renders, the scripted
+     // presses run at vblank), so each is chained rather than replaced.
+     double render_wall_s=0, present_wall_s=0, pace_wall_s=0;
++    std::uint64_t pacing_rebases=0;
++    double pacing_rebased_s=0;
+     std::unique_ptr<Live> live;
+     if (window_mode) {
+         live = std::make_unique<Live>(sys.memory, pvr);
+@@ -1754,9 +1757,9 @@
+         const auto started = std::chrono::steady_clock::now();
+         // Wall-clock time the guest was stopped for, which the pacing below owes back. Without it
+         // the run would sprint to catch up the moment the binding screen closed.
+-        auto paused_for = std::chrono::steady_clock::duration::zero();
++        ray2dream::RealtimePacer pacer(started);
+         auto previous_vblank = std::move(sys.spg.on_vblank_out);
+-        sys.spg.on_vblank_out = [&, previous_vblank, started] {
++        sys.spg.on_vblank_out = [&, previous_vblank, pacer]() mutable {
+             if (previous_vblank)
+                 previous_vblank();
+             const auto present_start=std::chrono::steady_clock::now();
+@@ -1776,21 +1779,19 @@
+                     // with.
+                     std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                 }
+-                paused_for += std::chrono::steady_clock::now() - paused_at;
++                pacer.pause(std::chrono::steady_clock::now() - paused_at);
+             }
+             // Scripted presses win while they are held, so --press still works with a window open.
+             if (scripted.empty() || pad_ptr->state.buttons == 0xFFFFu)
+                 live->read_controls(pad_ptr->state);
+             if (unthrottled)
+                 return;
+-            const auto guest =
+-                std::chrono::duration<double>(static_cast<double>(sys.ctx.cycles) / 200e6);
+-            const auto target =
+-                started + paused_for +
+-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(guest);
+             const auto now = std::chrono::steady_clock::now();
+-            if (target > now && target - now < std::chrono::seconds(1)) {
+-                std::this_thread::sleep_for(target - now);
++            const auto delay = pacer.delay(now, sys.ctx.cycles);
++            pacing_rebases = pacer.rebases();
++            pacing_rebased_s = std::chrono::duration<double>(pacer.rebased()).count();
++            if (delay > ray2dream::RealtimePacer::Duration::zero()) {
++                std::this_thread::sleep_for(delay);
+                 pace_wall_s+=std::chrono::duration<double>(std::chrono::steady_clock::now()-now).count();
+             }
+         };
+@@ -2150,7 +2151,7 @@
+ #ifdef DREAM_WITH_AUDIO
+     if (sink.is_open()) {
+         sink.flush();
+-        std::printf("audio: %llu samples played in %llu blocks, %llu dropped, %u still queued\n",
++        std::printf("audio: %llu stereo frames generated, %llu blocks submitted, %llu stereo frames dropped, %u still queued\n",
+                     static_cast<unsigned long long>(sink.pushed),
+                     static_cast<unsigned long long>(sink.blocks),
+                     static_cast<unsigned long long>(sink.dropped), sink.queued_samples());
+@@ -2173,6 +2174,7 @@
+ #ifdef DREAM_WITH_RENDERER
+     if (live) {
+         std::printf("Ray2Dream timing: host=%.3fs render=%.3fs present=%.3fs pacing=%.3fs remaining=%.3fs\n",host_s,render_wall_s,present_wall_s,pace_wall_s,host_s-render_wall_s-present_wall_s-pace_wall_s);
++        std::printf("Ray2Dream pacing: %llu late rebases, %.3fs wall-clock lag discarded\n", static_cast<unsigned long long>(pacing_rebases), pacing_rebased_s);
+         std::printf(
+             "window: %llu frames drawn (%llu with a background plane), %llu presented (%llu "
+             "decoded from video memory), %llu written back; textures %u decoded, %u failed, %u "
+--- /dev/null
++++ b/runtime/boot/realtime_pacer.hpp
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++#include <chrono>
++#include <cstdint>
++
++namespace ray2dream {
++// Owned by the vblank callback. Keep short scheduling jitter recoverable, but
++// never rush through seconds of guest time after a long host-side stall.
++class RealtimePacer {
++public:
++    using Clock = std::chrono::steady_clock;
++    using Duration = Clock::duration;
++    using Time = Clock::time_point;
++    explicit RealtimePacer(Time started) : origin_(started) {}
++    void pause(Duration d) { origin_ += d; }
++    Duration delay(Time now, std::uint64_t guest_cycles) {
++        const auto guest = std::chrono::duration_cast<Duration>(
++            std::chrono::duration<double>(static_cast<double>(guest_cycles) / 200e6));
++        const auto target = origin_ + guest;
++        if (now - target > std::chrono::milliseconds(50)) {
++            origin_ += now - target;
++            rebased_ += now - target;
++            ++rebases_;
++            return Duration::zero();
++        }
++        if (target > now && target - now < std::chrono::seconds(1)) return target - now;
++        return Duration::zero();
++    }
++    std::uint64_t rebases() const { return rebases_; }
++    Duration rebased() const { return rebased_; }
++private:
++    Time origin_;
++    Duration rebased_{};
++    std::uint64_t rebases_ = 0;
++};
++}

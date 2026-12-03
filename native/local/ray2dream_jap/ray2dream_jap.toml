@@ -1,0 +1,36 @@
+[game]
+id = "ray2dream_jap"
+title = "RAYMAN THE GREAT ESCAPE"
+region = "Japan"
+product = "T17703M"
+[disc]
+image = "Rayman2.chd"
+[binary]
+path = "BOOT.BIN"
+load_address = 0x8C010000
+link_address = 0x0C010000
+entry = 0x8C010000
+[[relocations]]
+source = 0x0C0E2EB4
+size = 0x34
+dest = 0x8C000000
+entries = [0x8C000000]
+[[relocations]]
+source = 0x0C0E2E20
+size = 0x3C
+dest = 0x8C000100
+entries = [0x8C000100]
+[[relocations]]
+source = 0x0C0E2E20
+size = 0x3C
+dest = 0x8C000400
+entries = [0x8C000400]
+[[relocations]]
+source = 0x0C0E2E58
+size = 0x60
+dest = 0x8C000600
+entries = [0x8C000600]
+[functions]
+pointers = true
+sweep = true
+extra = []

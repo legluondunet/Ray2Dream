@@ -1,0 +1,328 @@
+--- a/vendor/dream-recomp/render/include/dream/render/display_list.h
++++ b/vendor/dream-recomp/render/include/dream/render/display_list.h
+@@ -60,6 +60,8 @@
+ struct ModifierTriangle {
+     float x[3] = {}, y[3] = {}, z[3] = {};
+     std::uint32_t isp = 0;
++    unsigned list=0, tile_clip=0;
++    bool last=false;
+ };
+ 
+ // Everything one render needs.
+--- a/vendor/dream-recomp/render/include/dream/render/vk/renderer.h
++++ b/vendor/dream-recomp/render/include/dream/render/vk/renderer.h
+@@ -30,6 +30,8 @@
+     float alpha_ref = 1.0f / 255.0f;
+     FogSettings fog{};
+     bool fog_enabled = false;
++    bool shadows_enabled=false;
++    std::uint32_t shadow_register=0;
+     RegionSort sort_mode = RegionSort::Unknown;
+ };
+ 
+@@ -44,6 +46,7 @@
+     bool prepare_oit(VkImageView colour, VkImageView depth);
+     bool oit_failed() const;
+     bool oit_enabled() const { return oit_; }
++    std::uint64_t shadow_frames=0, shadow_unsupported=0, shadow_triangles=0;
+     std::uint64_t oit_frames=0, oit_fallbacks=0, oit_presort=0, oit_unknown=0;
+     // Points the renderer at the guest's video and palette memory so textures can be decoded.
+     void set_memory(const std::uint8_t* vram, std::size_t vram_size,
+--- a/vendor/dream-recomp/render/shaders/geometry.frag
++++ b/vendor/dream-recomp/render/shaders/geometry.frag
+@@ -24,6 +24,10 @@
+     vec4 vertex_colour;
+     vec4 params;
+     uvec4 entries[32];
++    vec4 shadow_params;
++    vec4 shadow_origin;
++    vec4 shadow_groups[64];
++    vec4 shadow_triangles[768];
+ } fog;
+ float fog_coefficient(float inv_w) {
+     float z=clamp(fog.params.x*inv_w,1.0,255.9999);
+@@ -40,10 +44,38 @@
+ 
+ layout(location = 0) out vec4 o_colour;
+ 
++// Depth-aware intensity shadow volumes, evaluated per receiver fragment.
++float shadow_edge(vec3 a,vec3 b,vec2 p) { return (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x); }
++bool shadow_inside(float e,vec3 a,vec3 b) { return e>0.0 || (e==0.0 && (b.y<a.y || (b.y==a.y && b.x>a.x))); }
++bool in_shadow(float inv_w) {
++    vec2 p=gl_FragCoord.xy*fog.shadow_params.zw+fog.shadow_origin.xy;
++    int list=(push.mode&1024)!=0?3:1;
++    bool result=false;
++    for(int g=0;g<int(fog.shadow_params.x);++g) {
++        vec4 m=fog.shadow_groups[g*2],bounds=fog.shadow_groups[g*2+1];
++        if(int(m.z)!=list || any(lessThan(p,bounds.xy)) || any(greaterThan(p,bounds.zw)))continue;
++        bool parity=false;
++        for(int i=int(m.x);i<int(m.x+m.y);++i) {
++            vec3 a=fog.shadow_triangles[3*i].xyz,b=fog.shadow_triangles[3*i+1].xyz,c=fog.shadow_triangles[3*i+2].xyz;
++            float area=shadow_edge(a,b,c.xy); if(area==0.0)continue;
++            if(area<0.0){vec3 q=b;b=c;c=q;area=-area;}
++            float ea=shadow_edge(b,c,p),eb=shadow_edge(c,a,p),ec=shadow_edge(a,b,p);
++            if(shadow_inside(ea,b,c)&&shadow_inside(eb,c,a)&&shadow_inside(ec,a,b)&&
++                (ea*a.z+eb*b.z+ec*c.z)/area>inv_w)parity=!parity;
++        }
++        if(int(m.w)==1)result=result||parity;else result=result&&!parity;
++    }
++    return result;
++}
++
+ void main() {
+     const float inv_w = v_uv.z;
+     vec4 base = v_base / inv_w;
+     vec4 offset_colour = v_offset / inv_w;
++    if((push.mode&512)!=0 && in_shadow(inv_w)) {
++        base.rgb*=fog.shadow_params.y;
++        offset_colour.rgb*=fog.shadow_params.y;
++    }
+     // "Use alpha" clear means the surface is opaque however its colours are encoded: the vertex
+     // alpha is data for something else and must not reach the blender. Crazy Taxi's title logo is
+     // in the translucent list with this clear on every polygon, and honouring the alpha instead
+--- a/vendor/dream-recomp/render/shaders/geometry_oit.frag
++++ b/vendor/dream-recomp/render/shaders/geometry_oit.frag
+@@ -27,6 +27,10 @@
+     vec4 vertex_colour;
+     vec4 params;
+     uvec4 entries[32];
++    vec4 shadow_params;
++    vec4 shadow_origin;
++    vec4 shadow_groups[64];
++    vec4 shadow_triangles[768];
+ } fog;
+ float fog_coefficient(float inv_w) {
+     float z=clamp(fog.params.x*inv_w,1.0,255.9999);
+@@ -47,10 +51,38 @@
+ layout(std430,set=2,binding=1) buffer Fragments { Fragment fragments[]; };
+ const uint K=16u;
+ 
++// Depth-aware intensity shadow volumes, evaluated per receiver fragment.
++float shadow_edge(vec3 a,vec3 b,vec2 p) { return (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x); }
++bool shadow_inside(float e,vec3 a,vec3 b) { return e>0.0 || (e==0.0 && (b.y<a.y || (b.y==a.y && b.x>a.x))); }
++bool in_shadow(float inv_w) {
++    vec2 p=gl_FragCoord.xy*fog.shadow_params.zw+fog.shadow_origin.xy;
++    int list=(push.mode&1024)!=0?3:1;
++    bool result=false;
++    for(int g=0;g<int(fog.shadow_params.x);++g) {
++        vec4 m=fog.shadow_groups[g*2],bounds=fog.shadow_groups[g*2+1];
++        if(int(m.z)!=list || any(lessThan(p,bounds.xy)) || any(greaterThan(p,bounds.zw)))continue;
++        bool parity=false;
++        for(int i=int(m.x);i<int(m.x+m.y);++i) {
++            vec3 a=fog.shadow_triangles[3*i].xyz,b=fog.shadow_triangles[3*i+1].xyz,c=fog.shadow_triangles[3*i+2].xyz;
++            float area=shadow_edge(a,b,c.xy); if(area==0.0)continue;
++            if(area<0.0){vec3 q=b;b=c;c=q;area=-area;}
++            float ea=shadow_edge(b,c,p),eb=shadow_edge(c,a,p),ec=shadow_edge(a,b,p);
++            if(shadow_inside(ea,b,c)&&shadow_inside(eb,c,a)&&shadow_inside(ec,a,b)&&
++                (ea*a.z+eb*b.z+ec*c.z)/area>inv_w)parity=!parity;
++        }
++        if(int(m.w)==1)result=result||parity;else result=result&&!parity;
++    }
++    return result;
++}
++
+ void main() {
+     const float inv_w = v_uv.z;
+     vec4 base = v_base / inv_w;
+     vec4 offset_colour = v_offset / inv_w;
++    if((push.mode&512)!=0 && in_shadow(inv_w)) {
++        base.rgb*=fog.shadow_params.y;
++        offset_colour.rgb*=fog.shadow_params.y;
++    }
+     // "Use alpha" clear means the surface is opaque however its colours are encoded: the vertex
+     // alpha is data for something else and must not reach the blender. Crazy Taxi's title logo is
+     // in the translucent list with this clear on every polygon, and honouring the alpha instead
+--- a/vendor/dream-recomp/render/src/display_list.cpp
++++ b/vendor/dream-recomp/render/src/display_list.cpp
+@@ -415,6 +415,7 @@
+ void DisplayList::handle_modifier_vertex(const std::uint32_t a[8], const std::uint32_t b[8]) {
+     ModifierTriangle t;
+     t.isp = current_.isp;
++    t.list=list_; t.tile_clip=current_.tile_clip; t.last=pcw_volume(current_.pcw)!=0;
+     t.x[0] = as_float(a[1]);
+     t.y[0] = as_float(a[2]);
+     t.z[0] = as_float(a[3]);
+--- a/vendor/dream-recomp/render/src/pixel_sort_probe.cpp
++++ b/vendor/dream-recomp/render/src/pixel_sort_probe.cpp
+@@ -49,5 +49,38 @@
+     if(!off.render(renderer,f,geom))return 7;
+     bool overflow=renderer.oit_fallbacks==1;std::printf("overflow fallback: %s (%llu)\n",overflow?"PASS":"FAIL",static_cast<unsigned long long>(renderer.oit_fallbacks));ok &= overflow;
+     ok &= colour(off,8,12,255,0,0,"overflow redraw retained all red layers");
++    if(!std::getenv("RAY2DREAM_SKIP_SHADOW_PROBE")) {
++        // A planar inclusion volume in front of a receiver, with an exclusion cutout.
++        const auto volume=[&](float x,float y,float z,float w,unsigned list,unsigned op) {
++            ModifierTriangle m{};m.list=list;m.last=op!=0;m.isp=op<<29;
++            m.x[0]=x;m.y[0]=y;m.x[1]=x+w;m.y[1]=y;m.x[2]=x;m.y[2]=y+w;
++            m.z[0]=m.z[1]=m.z[2]=z;f.modifiers.push_back(m);
++        };
++        geom.shadows_enabled=true;geom.shadow_register=0x180;
++        f.clear();quad(f,ListType::Opaque,0,0,W,H,.5f,.5f,0xffffffff);
++        f.lists[0].back().pcw|=0x80;
++        quad(f,ListType::Opaque,12,4,20,12,.9f,.9f,0xffff0000);
++        f.lists[0].back().pcw|=0x80; // in front of modifier, must remain bright
++        quad(f,ListType::Opaque,4,16,12,24,.55f,.55f,0xff00ff00); // nonreceiver
++        volume(0,0,.8f,40,1,1);volume(2,2,.8f,6,1,2);
++        if(!off.render(renderer,f,geom))return 8;
++        ok &= colour(off,10,14,128,128,128,"shadow: opaque receiver");
++        ok &= colour(off,3,3,255,255,255,"shadow: exclusion cutout");
++        ok &= colour(off,52,30,255,255,255,"shadow: outside volume");
++        ok &= colour(off,16,8,255,0,0,"shadow: nearer geometry unchanged");
++        ok &= colour(off,8,20,0,255,0,"shadow: nonreceiver unchanged");
++        f.clear();quad(f,ListType::Translucent,0,0,W,H,.5f,.5f,0x80ff0000);
++        f.lists[2].back().pcw|=0x80;
++        volume(0,0,.8f,40,3,1);
++        if(!off.render(renderer,f,geom))return 9;
++        ok &= colour(off,10,14,64,0,0,"shadow: translucent receiver");
++        ok &= colour(off,52,30,128,0,0,"shadow: translucent outside");
++        f.modifiers[0].list=1;
++        if(!off.render(renderer,f,geom))return 10;
++        ok &= colour(off,10,14,128,0,0,"shadow: opaque modifier does not shade translucent list");
++        geom.shadows_enabled=false;
++        if(!off.render(renderer,f,geom))return 11;
++        ok &= colour(off,10,14,128,0,0,"shadow: disabled comparison");
++    }
+     std::printf("Pixel sort GPU probe: %s\n",ok?"PASS":"FAIL");return ok?0:1;
+ }
+--- a/vendor/dream-recomp/render/src/vk/renderer.cpp
++++ b/vendor/dream-recomp/render/src/vk/renderer.cpp
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ #include "dream/render/tsp.h"
++#include "dream/render/shadow_volume.h"
+ 
+ #include "geometry_frag.h"
+ #include "geometry_vert.h"
+@@ -99,8 +100,10 @@
+ struct alignas(16) FogUniform {
+     float table_colour[4], vertex_colour[4], params[4];
+     std::uint32_t entries[128];
++    ShadowUniform shadows;
+ };
+-static_assert(sizeof(FogUniform) == 560);
++static_assert(sizeof(FogUniform) == 560+sizeof(ShadowUniform));
++static_assert(sizeof(FogUniform)<=16384);
+ void unpack_fog_colour(std::uint32_t rgba, float* out) {
+     for (unsigned i=0;i<4;++i) out[i]=static_cast<float>((rgba>>(8*i))&255u)/255.0f;
+ }
+@@ -491,7 +494,15 @@
+     fog.params[1]=geometry.fog_enabled?1.0f:0.0f;
+     for(unsigned i=0;i<128;++i)
+         fog.entries[i]=(std::uint32_t(geometry.fog.factor[i])<<8)|geometry.fog.delta[i];
+-    fog_buffer_.write(&fog,sizeof(fog));
++    bool have_shadows=false;
++    if(geometry.shadows_enabled&&!frame.modifiers.empty()) {
++        have_shadows=prepare_shadows(frame,geometry.shadow_register,fog.shadows);
++        if(have_shadows) { ++shadow_frames;shadow_triangles+=frame.modifiers.size(); }
++        else ++shadow_unsupported;
++    }
++    fog.shadows.params[2]=geometry.width/target.width; fog.shadows.params[3]=geometry.height/target.height;
++    fog.shadows.origin[0]=geometry.left; fog.shadows.origin[1]=geometry.top;
++    fog_buffer_.write(&fog,have_shadows?sizeof(fog):560);
+     vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,1,1,&fog_set_,0,nullptr);
+     const VkDeviceSize zero = 0;
+     VkBuffer buffer = vertices_.handle();
+@@ -584,6 +595,9 @@
+             push.mode |= 32;
+             ++punch_through_polygons;
+         }
++        if(have_shadows && (p.pcw&0x80u) && !(p.pcw&0x40u)) {
++            push.mode|=512; if(item.blended)push.mode|=1024;
++        }
+         if (tsp_use_alpha(p.tsp))
+             push.mode |= 64;
+         push.mode |= static_cast<std::int32_t>(tsp_fog_control(p.tsp)) << 7;
+--- a/vendor/dream-recomp/runtime/boot/boot_main.cpp
++++ b/vendor/dream-recomp/runtime/boot/boot_main.cpp
+@@ -209,6 +209,8 @@
+         geometry.alpha_ref = static_cast<float>(pvr_.reg(0x11C) & 0xFFu) / 255.0f;
+         dream::render::describe_fog(pvr_.reg_block(),geometry.fog);
+         geometry.fog_enabled=std::getenv("RAY2DREAM_NO_FOG")==nullptr;
++        geometry.shadows_enabled=std::getenv("RAY2DREAM_SHADOW_VOLUMES")!=nullptr;
++        geometry.shadow_register=pvr_.reg(0x74);
+         if(renderer.oit_enabled())geometry.sort_mode=dream::render::region_sort(pvr_.reg_block(),memory_.vram(),dream::mem::DcMemory::kVramSize);
+         // Palette memory is re-read every render but only invalidates the cache when it has
+         // actually changed, which is rare; dropping it every frame would decode every texture
+@@ -2403,6 +2405,7 @@
+             static_cast<unsigned long long>(pt.attempts),static_cast<unsigned long long>(pt.submits),static_cast<unsigned long long>(pt.presents),static_cast<unsigned long long>(live->coalesced),int(live->coalesce_present));
+         std::printf("Ray2Dream scanout: strict=%d second_target=%d older_target_vblanks=%llu\n", int(live->strict_scanout), int(live->second_ready), static_cast<unsigned long long>(live->older_target_selected));
+         std::printf("Ray2Dream pixel sort: enabled=%d auto_attempts=%llu presort=%llu unknown_or_fallback=%llu fallback_redraws=%llu\n",int(live->renderer.oit_enabled()),static_cast<unsigned long long>(live->renderer.oit_frames),static_cast<unsigned long long>(live->renderer.oit_presort),static_cast<unsigned long long>(live->renderer.oit_unknown),static_cast<unsigned long long>(live->renderer.oit_fallbacks));
++        std::printf("Ray2Dream shadows: enabled=%d supported_draws=%llu unsupported_draws=%llu triangles=%llu\n",int(live->geometry.shadows_enabled),static_cast<unsigned long long>(live->renderer.shadow_frames),static_cast<unsigned long long>(live->renderer.shadow_unsupported),static_cast<unsigned long long>(live->renderer.shadow_triangles));
+         std::printf("Ray2Dream upload path: GPU=%llu CPU=%llu enabled=%d\n", static_cast<unsigned long long>(live->gpu_uploads), static_cast<unsigned long long>(live->cpu_uploads), int(live->gpu_present));
+         std::printf("Ray2Dream pacing: %llu late rebases, %.3fs wall-clock lag discarded\n", static_cast<unsigned long long>(pacing_rebases), pacing_rebased_s);
+         std::printf(
+--- /dev/null
++++ b/vendor/dream-recomp/render/include/dream/render/shadow_volume.h
+@@ -0,0 +1,72 @@
++// Bounded experimental intensity-volume evaluator. The TA stream is the source of
++// geometry; parameter-selection volumes and unsupported cull/clip modes stay disabled.
++#pragma once
++#include "dream/render/display_list.h"
++#include <array>
++#include <algorithm>
++#include <cmath>
++#include <limits>
++namespace dream::render {
++constexpr unsigned kShadowTriangles=256, kShadowGroups=32;
++struct alignas(16) ShadowUniform {
++    // count, scale, guest pixel width / host width, guest pixel height / host height
++    std::array<float,4> params{};
++    std::array<float,4> origin{};
++    // pairs of vec4: first/count/list/operation, min x/y/max x/y
++    std::array<std::array<float,4>,kShadowGroups*2> groups{};
++    // three vec4s per triangle, one position in each.
++    std::array<std::array<float,4>,kShadowTriangles*3> triangles{};
++};
++static_assert(sizeof(ShadowUniform)==13344);
++inline bool intensity_shadow_mode(std::uint32_t reg) {return (reg & 0x100u)!=0;}
++inline float intensity_shadow_scale(std::uint32_t reg) {return float(reg&255u)/256.f;}
++inline bool prepare_shadows(const Frame& frame,std::uint32_t reg,ShadowUniform& u) {
++    u={};
++    if(frame.modifiers.empty())return true;
++    if(!intensity_shadow_mode(reg)||frame.modifiers.size()>kShadowTriangles)return false;
++    unsigned begin=0, groups=0;
++    unsigned list=frame.modifiers.front().list;
++    float l=std::numeric_limits<float>::max(),t=l,r=-l,b=-l;
++    for(unsigned i=0;i<frame.modifiers.size();++i) {
++        const auto& m=frame.modifiers[i];const unsigned op=m.isp>>29;
++        // Only ordinary uncullled, unclipped volumes; require explicit terminal header.
++        if((m.list!=1&&m.list!=3)||m.list!=list||((m.isp>>27)&3u)!=0||m.tile_clip!=0||
++            (m.last ? (op!=1&&op!=2) : op!=0))return false;
++        for(unsigned j=0;j<3;++j) {
++            if(!std::isfinite(m.x[j])||!std::isfinite(m.y[j])||!std::isfinite(m.z[j]))return false;
++            u.triangles[3*i+j]={m.x[j],m.y[j],m.z[j],0};
++            l=std::min(l,m.x[j]);t=std::min(t,m.y[j]);r=std::max(r,m.x[j]);b=std::max(b,m.y[j]);
++        }
++        if(!m.last)continue;
++        if(groups>=kShadowGroups)return false;
++        u.groups[2*groups]={float(begin),float(i+1-begin),float(list),float(op)};
++        u.groups[2*groups+1]={l,t,r,b};++groups;begin=i+1;
++        l=t=std::numeric_limits<float>::max();r=b=-l;
++        if(begin<frame.modifiers.size())list=frame.modifiers[begin].list;
++    }
++    if(begin!=frame.modifiers.size())return false;
++    u.params[0]=float(groups);u.params[1]=intensity_shadow_scale(reg);return true;
++}
++// CPU reference of the triangle coverage and Boolean volume composition used in GLSL.
++inline bool shadow_at(const ShadowUniform& u,unsigned list,float x,float y,float depth) {
++    using V=std::array<float,4>;
++    auto edge=[](const V& a,const V& b,float x,float y){return (b[0]-a[0])*(y-a[1])-(b[1]-a[1])*(x-a[0]);};
++    auto inside=[](float e,const V& a,const V& b){return e>0||(e==0&&(b[1]<a[1]||(b[1]==a[1]&&b[0]>a[0])));};
++    bool result=false;
++    for(unsigned g=0;g<unsigned(u.params[0]);++g) {
++        auto meta=u.groups[g*2],bounds=u.groups[g*2+1];
++        if(unsigned(meta[2])!=list||x<bounds[0]||y<bounds[1]||x>bounds[2]||y>bounds[3])continue;
++        bool parity=false;
++        for(unsigned i=unsigned(meta[0]);i<unsigned(meta[0]+meta[1]);++i) {
++            auto a=u.triangles[3*i],b=u.triangles[3*i+1],c=u.triangles[3*i+2];
++            float area=edge(a,b,c[0],c[1]);if(area==0)continue;
++            if(area<0){std::swap(b,c);area=-area;}
++            float ea=edge(b,c,x,y),eb=edge(c,a,x,y),ec=edge(a,b,x,y);
++            if(inside(ea,b,c)&&inside(eb,c,a)&&inside(ec,a,b)&&
++               (ea*a[2]+eb*b[2]+ec*c[2])/area>depth)parity=!parity;
++        }
++        if(unsigned(meta[3])==1)result=result||parity;else result=result&&!parity;
++    }
++    return result;
++}
++}
