@@ -16,7 +16,10 @@ const RAM_SIZE:usize=64;
 type Ram=[u8;RAM_SIZE];
 #[repr(C)]
 struct Machine { regs:State, ram:Ram, fault:u32, cycles:u64 }
-type Native=unsafe extern "C" fn(*mut Machine);
+type Read=unsafe extern "C" fn(*mut Machine,u32,u32)->u32;
+type Write=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
+type Native=unsafe extern "C" fn(*mut Machine,Read,Write);
+mod aot;
 fn ram_offset(addr:u32,width:u32)->Option<usize>{
     if !matches!(width,1|2|4){return None;}
     let offset=addr.checked_sub(RAM_BASE)? as usize;
@@ -141,7 +144,7 @@ fn get(b: &mut FunctionBuilder, p: Value, r: usize) -> Value {
 fn put(b: &mut FunctionBuilder, p: Value, r: usize, v: Value) {
     b.ins().store(MemFlags::new(), v, p, (r*4) as i32);
 }
-fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, write_id:FuncId) -> Result<FuncId, Box<dyn std::error::Error>> {
+fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codegen::ir::Type) -> Result<(),Box<dyn std::error::Error>> {
     use Op::*;
     if words.is_empty() || words.len() > 64 { return Err("invalid block length".into()); }
     // A block may end in a single control transfer, with its one delay slot if required.
@@ -159,12 +162,14 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
             decoded.push(Some(decode(w)?));
         }
     }
-    let mut ctx = module.make_context();
-    let ptr = module.target_config().pointer_type();
-    ctx.func.signature.params.push(AbiParam::new(ptr));
-    let id = module.declare_function(&format!("sh4_block_{index}"), Linkage::Local, &ctx.func.signature)?;
-    let rd=module.declare_func_in_func(read_id,&mut ctx.func);
-    let wr=module.declare_func_in_func(write_id,&mut ctx.func);
+    // Pass host callbacks at execution time; never embed their addresses in cached code.
+    for _ in 0..3{ctx.func.signature.params.push(AbiParam::new(ptr));}
+    let mut read_sig=cranelift_codegen::ir::Signature::new(ctx.func.signature.call_conv);
+    read_sig.params.extend([AbiParam::new(ptr),AbiParam::new(types::I32),AbiParam::new(types::I32)]);
+    read_sig.returns.push(AbiParam::new(types::I32));
+    let mut write_sig=read_sig.clone();
+    write_sig.returns.clear();
+    write_sig.params.push(AbiParam::new(types::I32));
     let mut fbc = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
     let entry = b.create_block();
@@ -173,6 +178,10 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
     b.switch_to_block(entry);
     b.seal_block(entry);
     let p = b.block_params(entry)[0];
+    let read_ptr=b.block_params(entry)[1];
+    let write_ptr=b.block_params(entry)[2];
+    let rd=b.import_signature(read_sig);
+    let wr=b.import_signature(write_sig);
     let start_pc=get(&mut b,p,PC);
     let mut exit_pc=None;
     for (i,(&word, op)) in words.iter().zip(decoded).enumerate() {
@@ -200,7 +209,7 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
             LdsPr => { let v=get(&mut b,p,n); put(&mut b,p,PR,v); continue; },
             Load(width,inc)=>{
                 let w=b.ins().iconst(types::I32,width as i64);
-                let call=b.ins().call(rd,&[p,x,w]);
+                let call=b.ins().call_indirect(rd,read_ptr,&[p,x,w]);
                 let raw=b.inst_results(call)[0];
                 check_fault(&mut b,p,fault_exit);
                 if inc && n!=m{
@@ -221,7 +230,7 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
                 // When Rn==Rm, predecrement stores the updated register.
                 let value=if dec && n==m{addr}else{x};
                 let w=b.ins().iconst(types::I32,width as i64);
-                b.ins().call(wr,&[p,addr,w,value]);
+                b.ins().call_indirect(wr,write_ptr,&[p,addr,w,value]);
                 check_fault(&mut b,p,fault_exit);
                 continue;
             }
@@ -262,6 +271,12 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
     b.ins().return_(&[]);
     b.switch_to_block(fault_exit);b.seal_block(fault_exit);b.ins().return_(&[]);
     b.finalize();
+    Ok(())
+}
+fn compile(module:&mut JITModule, words:&[u16], index:usize)->Result<FuncId,Box<dyn std::error::Error>>{
+    let mut ctx=module.make_context();
+    lower(&mut ctx,words,module.target_config().pointer_type())?;
+    let id=module.declare_function(&format!("sh4_block_{index}"),Linkage::Local,&ctx.func.signature)?;
     module.define_function(id,&mut ctx)?;
     Ok(id)
 }
@@ -300,35 +315,23 @@ fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
 }
 fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     let start=Instant::now();
-    let mut builder=JITBuilder::new(default_libcall_names())?;
-    builder.symbol("ray2dream_read",ram_read as *const u8);
-    builder.symbol("ray2dream_write",ram_write as *const u8);
-    let mut module=JITModule::new(builder);
-    let mut sig=module.make_signature();
-    sig.params.push(AbiParam::new(module.target_config().pointer_type()));
-    sig.params.push(AbiParam::new(types::I32));
-    sig.params.push(AbiParam::new(types::I32));
-    sig.returns.push(AbiParam::new(types::I32));
-    let read_id=module.declare_function("ray2dream_read",Linkage::Import,&sig)?;
-    sig.returns.clear();
-    sig.params.push(AbiParam::new(types::I32));
-    let write_id=module.declare_function("ray2dream_write",Linkage::Import,&sig)?;
+    let mut module=JITModule::new(JITBuilder::new(default_libcall_names())?);
     let mut ids=BTreeMap::new();
     for case in cases {
         if !ids.contains_key(&case.words) {
-            let id=compile(&mut module,&case.words,ids.len(),read_id,write_id)?;
+            let id=compile(&mut module,&case.words,ids.len())?;
             ids.insert(case.words.clone(),id);
         }
     }
-    let rf=compile(&mut module,&[0x6122,0xe301],ids.len(),read_id,write_id)?;
-    let wf=compile(&mut module,&[0x2122,0xe301],ids.len()+1,read_id,write_id)?;
+    let rf=compile(&mut module,&[0x6122,0xe301],ids.len())?;
+    let wf=compile(&mut module,&[0x2122,0xe301],ids.len()+1)?;
     module.finalize_definitions()?;
     println!("Compiled {} unique blocks in {:.3} ms", ids.len(),start.elapsed().as_secs_f64()*1000.);
     let start=Instant::now();
     for (i,c) in cases.iter().enumerate() {
         let mut state=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in};
         let f:Native=unsafe { std::mem::transmute(module.get_finalized_function(ids[&c.words])) };
-        unsafe{f(&mut state);}
+        unsafe{f(&mut state,ram_read,ram_write);}
         if state.regs!=c.expected || state.ram!=c.ram_out || state.cycles!=c.cycles_out || state.fault!=0{
             return Err(format!("case {i} words {:04x?}: got {:08x?}, expected {:08x?}, RAM match={}, cycles={}/{}, fault={}",c.words,state.regs,c.expected,state.ram==c.ram_out,state.cycles,c.cycles_out,state.fault).into());
         }
@@ -340,17 +343,17 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
             let mut s=Machine{regs:[0;19],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
             s.regs[reg]=addr;
             let before=s.regs;
-            unsafe{f(&mut s);}
+            unsafe{f(&mut s,ram_read,ram_write);}
             if s.fault!=1 || s.regs!=before || s.ram!=[0xa5;RAM_SIZE] || s.cycles!=1{
                 return Err("invalid guest memory access did not stop block safely".into());
             }
         }
     }
     println!("PASS: 10 out-of-range RAM accesses stopped without writeback or subsequent instruction");
-    if compile(&mut module,&[0xffff],ids.len()+2,read_id,write_id).is_ok() { return Err("unsupported opcode accepted".into()); }
+    if compile(&mut module,&[0xffff],ids.len()+2).is_ok() { return Err("unsupported opcode accepted".into()); }
     println!("PASS: unsupported opcode rejected");
     for words in [&[0xa000][..],&[0xa000,0x8900][..],&[0x8900,0x0009][..],&[0xa000,0x0009,0x0009][..]]{
-        if compile(&mut module,words,ids.len()+3,read_id,write_id).is_ok(){
+        if compile(&mut module,words,ids.len()+3).is_ok(){
             return Err("malformed branch block accepted".into());
         }
     }
@@ -367,7 +370,14 @@ fn self_test() -> Vec<Case> {
     },cycles_in:0xffff_fffc,cycles_out:0x1_0000_0005,ram_in:[0;RAM_SIZE],ram_out:[0;RAM_SIZE]}]
 }
 fn main() -> Result<(),Box<dyn std::error::Error>> {
-    let arg=std::env::args().nth(1);
+    let args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("--aot-validate") && args.len()==3{
+        return aot::validate(&args[2]);
+    }
+    if args.get(1).map(String::as_str)==Some("--aot-reload") && args.len()==5{
+        return aot::reload(&args[2],&args[3],&args[4]);
+    }
+    let arg=args.get(1).cloned();
     if arg.as_deref()==Some("--help") {
         println!("ray2dream-cranelift-probe [--self-test | ORACLE.txt]"); return Ok(());
     }

@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 04
+# SH-4 / Cranelift feasibility experiment 05
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -11,3 +11,9 @@ Prototype 02 passed 10,624 differential cases per OS. Prototype 03 passed 15,616
 Prototype 04 adds 34 control/PR blocks (4,352 cases), testing taken/not-taken branches, signed displacements, indirect targets, PR write/read order and captured conditions/targets through delay slots, with all earlier cases now also comparing PC, PR and 64-bit cycle count. It compiles a single basic block, not yet a multi-block dispatcher. RTE, interrupts, exception semantics and production memory are not included.
 
 Next gates: instruction coverage, production memory/MMIO helpers, multi-block dispatch, IRQs, FPU, nonlocal returns, cache invalidation, C ABI integration without C++ exceptions crossing Rust frames, synthetic tests and game compatibility. Static SDL3/libchdr and precompiled shaders are separate packaging work; Vulkan system driver remains required. No dependency-free game executable exists yet.
+
+## Prototype 05: compile once, reload in a fresh process
+
+Prototype 04 passed 19,968 cases on both operating systems. Both backends now share the same lowering, and callbacks are passed through the native ABI at invocation instead of embedding process-specific addresses. The AOT test uses Cranelift Context directly, rejects all external relocations, writes a bounded cache of synthetic blocks, then launches a fresh process that validates the parent-provided SHA-256 and exact block keys and maps RW -> RX. All 19,968 reference cases must pass in both JIT and AOT modes. Four invalid-cache tests must fail before mapping. No external compiler/linker is called at reload.
+
+This is strictly a CI proof of concept on the same host, not a production cache format. The digest is integrity only, not a defense against attacker-controlled cache and metadata. Production needs a secure cache policy, CPU-feature and build/patch/disc fingerprints, crash-safe publication, complete coverage, dispatch and runtime integration. Do not distribute or load arbitrary native caches. No original game code or cache is uploaded. Reports only pending dependency license review.

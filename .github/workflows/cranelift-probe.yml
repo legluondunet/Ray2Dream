@@ -61,6 +61,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then probe="$probe.exe"; fi
           "$probe" --self-test
           "$probe" oracle.txt | tee probe-report.txt
+          "$probe" --aot-validate oracle.txt | tee -a probe-report.txt
           cargo +stable metadata --format-version 1 --manifest-path experiments/cranelift/Cargo.toml > cargo-metadata.json
       - name: Upload experiment results (no combined binary pending license review)
         uses: actions/upload-artifact@v4

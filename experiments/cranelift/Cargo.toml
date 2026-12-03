@@ -10,3 +10,8 @@ cranelift-codegen = "=0.116.1"
 cranelift-frontend = "=0.116.1"
 cranelift-jit = "=0.116.1"
 cranelift-module = "=0.116.1"
+
+cranelift-native = "=0.116.1"
+memmap2 = "=0.9.9"
+sha2 = "=0.10.9"
+tempfile = "=3.20.0"
