@@ -34,3 +34,16 @@ if "split_generated.py" not in s:
     s = s.replace(needle, chunk + needle)
     s = s.replace('COMPILE_OPTIONS "-O1"', 'COMPILE_OPTIONS "-O0"')
     p.write_text(s, encoding="utf-8")
+
+# Preserve the actual SH-4 resume address at the entry IRQ poll. Otherwise
+# an interrupt can save the function entry in SPC and replay prior code.
+p = root / "translator/src/emit/emit.cpp"
+s = p.read_text(encoding="utf-8")
+a = "            out << \"    if (c.cycles >= c.next_event) { c.pc = \" << hexu(spec_.entry)"
+b = "            out << \"    if (c.cycles >= c.next_event) { c.pc = resume_pc ? resume_pc : \" << hexu(spec_.entry)"
+if s.count(b) == 1 and s.count(a) == 0:
+    pass  # already patched
+elif s.count(a) == 1 and s.count(b) == 0:
+    p.write_text(s.replace(a, b), encoding="utf-8")
+else:
+    raise RuntimeError("unexpected upstream SH-4 resume IRQ poll")
