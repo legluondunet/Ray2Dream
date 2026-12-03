@@ -35,11 +35,16 @@ int main(int argc,char** argv) {
             c.t=trial&1; c.sr=c.t; c.pc=base; c.next_event=UINT64_MAX;
             auto before=c;
             devinterp::Options opts;
-            opts.call_translated=false;opts.max_instructions=words.size()+1;
+            opts.call_translated=false;
+            // Straight-line code has no return instruction: stop exactly at the
+            // instruction budget, then verify the resulting guest PC.
+            opts.max_instructions=words.size();
             devinterp::Stats stats;
             const auto stop=devinterp::run(c,mem,base+uint32_t(words.size()*2),opts,&stats);
-            if(stop!=devinterp::Stop::Returned || stats.instructions!=words.size()) {
-                std::cerr<<"Interpreter failed at block "<<count<<"\n";return 1;
+            if(stop!=devinterp::Stop::StepLimit || stats.instructions!=words.size() ||
+               c.pc!=base+uint32_t(words.size()*2) || c.cycles!=words.size() || stats.native_calls!=0) {
+                std::cerr<<"Interpreter failed at case "<<count<<" pc=0x"<<std::hex<<c.pc
+                         <<" steps="<<std::dec<<stats.instructions<<" cycles="<<c.cycles<<"\n";return 1;
             }
             out<<std::dec<<words.size()<<std::hex;
             for(auto w:words)out<<' '<<w;
@@ -50,6 +55,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
+    if(count!=83*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     return out?0:1;
 }
