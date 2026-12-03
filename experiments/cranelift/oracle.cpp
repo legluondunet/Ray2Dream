@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
 #include <vector>
 int main(int argc,char** argv) {
     if(argc!=2) return 2;
@@ -24,14 +25,36 @@ int main(int argc,char** argv) {
     for(uint16_t word:{0x4010,0x0029,0x4000,0x4001,0x4021}) for(uint16_t n:{0,7,15}) blocks.push_back({uint16_t(word|(n<<8))});
     blocks.push_back({0x0008,0x0129,0x0018,0x0229,0x0009});
     blocks.push_back({0xe180,0x7101,0x6213,0x312c,0x4110,0x0329,0x4121,0x231a});
-    // 83 distinct blocks, 128 input contexts per block.
+    constexpr uint32_t data_base=0x8c020000;
+    const size_t integer_blocks=blocks.size();
+    for(uint16_t word:{0x6000,0x6001,0x6002,0x6004,0x6005,0x6006,
+                       0x2000,0x2001,0x2002,0x2004,0x2005,0x2006}){
+        for(auto pair:std::array<uint16_t,3>{0x0120,0x0110,0x0f00})blocks.push_back({uint16_t(word|pair)});
+    }
+    blocks.push_back({0x2122,0x6312,0x2126,0x6416});
+    blocks.push_back({0x2114,0x6114});
+    blocks.push_back({0x2120,0x6310,0x2121,0x6411});
+    // 83 integer + 39 memory blocks, each with 128 contexts.
     size_t count=0;
-    for(const auto& words:blocks) {
+    for(size_t block=0;block<blocks.size();++block) {
+        const auto& words=blocks[block];
         for(size_t i=0;i<words.size();++i) mem.write16(base+uint32_t(i*2),words[i]);
         for(unsigned trial=0;trial<128;++trial) {
             sh4::Ctx c{};
             for(unsigned r=0;r<16;++r) c.r[r]=trial<64?edges[(trial+r)%8]:random();
             if(trial<64) { c.r[1]=edges[trial/8]; c.r[2]=edges[trial%8]; }
+            if(block>=integer_blocks){
+                const uint32_t addr=data_base+4+4*(trial%14);
+                const uint16_t first=words[0];
+                const unsigned n=(first>>8)&15,m=(first>>4)&15;
+                if((first&0xf000)==0x6000)c.r[m]=addr;
+                else c.r[n]=addr;
+            }
+            std::array<uint8_t,64> ram{};
+            for(unsigned k=0;k<ram.size();++k){
+                ram[k]=uint8_t(trial<64?edges[(trial+k)%8]:random());
+                mem.write8(data_base+k,ram[k]);
+            }
             c.t=trial&1; c.sr=c.t; c.pc=base; c.next_event=UINT64_MAX;
             auto before=c;
             devinterp::Options opts;
@@ -51,11 +74,15 @@ int main(int argc,char** argv) {
             for(auto v:before.r)out<<' '<<v;
             out<<' '<<before.t;
             for(auto v:c.r)out<<' '<<v;
-            out<<' '<<c.t<<'\n';
+            out<<' '<<c.t<<' '<<std::setfill('0');
+            for(auto v:ram)out<<std::setw(2)<<unsigned(v);
+            out<<' ';
+            for(unsigned k=0;k<ram.size();++k)out<<std::setw(2)<<unsigned(mem.read8(data_base+k));
+            out<<'\n';
             ++count;
         }
     }
-    if(count!=83*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=122*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     return out?0:1;
 }
