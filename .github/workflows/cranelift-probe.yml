@@ -1,0 +1,74 @@
+name: Cranelift SH-4 experiment
+on:
+  push:
+    branches: [experiment/cranelift]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cranelift-probe-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-2022
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Windows oracle toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Generate Linux interpreter reference
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S experiments/cranelift -B oracle-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build oracle-build --target sh4-oracle --parallel 3
+          ./oracle-build/sh4-oracle oracle.txt
+      - name: Generate Windows interpreter reference
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -e
+          cmake -S experiments/cranelift -B oracle-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build oracle-build --target sh4-oracle --parallel 3
+          ./oracle-build/sh4-oracle.exe oracle.txt
+      - name: Rust toolchain (build runner only)
+        shell: bash
+        run: rustup toolchain install stable --profile minimal
+      - name: Build and execute native JIT probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable build --release --manifest-path experiments/cranelift/Cargo.toml
+          probe=experiments/cranelift/target/release/ray2dream-cranelift-probe
+          if [[ "$RUNNER_OS" == Windows ]]; then probe="$probe.exe"; fi
+          "$probe" --self-test
+          "$probe" oracle.txt | tee probe-report.txt
+          cargo +stable metadata --format-version 1 --manifest-path experiments/cranelift/Cargo.toml > cargo-metadata.json
+      - name: Upload experiment results (no combined binary pending license review)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cranelift-report-${{ matrix.platform }}
+          path: |
+            probe-report.txt
+            experiments/cranelift/Cargo.lock
+            cargo-metadata.json
+          retention-days: 3
+          if-no-files-found: error
