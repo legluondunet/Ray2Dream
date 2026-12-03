@@ -34,7 +34,32 @@ int main(int argc,char** argv) {
     blocks.push_back({0x2122,0x6312,0x2126,0x6416});
     blocks.push_back({0x2114,0x6114});
     blocks.push_back({0x2120,0x6310,0x2121,0x6411});
-    // 83 integer + 39 memory blocks, each with 128 contexts.
+    const size_t flow_blocks=blocks.size();
+    // Conditional branches: positive, negative and zero displacement, both T states.
+    for(uint16_t word:{0x8900,0x8b00,0x8d00,0x8f00}) {
+        for(uint16_t disp:{0,2,254}) {
+            if(word==0x8d00||word==0x8f00)
+                blocks.push_back({uint16_t(word|disp),uint16_t(disp==2?0x0018:0x0008)});
+            else blocks.push_back({uint16_t(word|disp)});
+        }
+    }
+    // BRA/BSR: signed displacement, BSR must expose new PR in its delay slot.
+    for(uint16_t word:{0xa000,0xb000}) for(uint16_t disp:{0,7,0xffe})
+        blocks.push_back({uint16_t(word|disp),uint16_t(word==0xb000?0x032a:0x7101)});
+    // JMP/JSR/BRAF/BSRF: capture register target before the slot changes it.
+    for(uint16_t word:{0x412b,0x410b,0x0223,0x0203}) {
+        blocks.push_back({word,uint16_t((word&0xf000)==0x4000?0x7102:0x7202)});
+        blocks.push_back({word,0x032a});
+    }
+    // RTS must capture old PR before slot writes it.
+    blocks.push_back({0x000b,0x432a});
+    blocks.push_back({0x000b,0x032a});
+    // Extra straight-line prefix cases verify control decisions after ALU changes.
+    blocks.push_back({0x3120,0x8902});
+    blocks.push_back({0x0008,0x8f02,0x0018});
+    blocks.push_back({0x432a,0x000b,0x7101});
+    blocks.push_back({0x432a,0x042a});
+    // 122 prior blocks + 34 control/PR blocks, 128 contexts each.
     size_t count=0;
     for(size_t block=0;block<blocks.size();++block) {
         const auto& words=blocks[block];
@@ -43,7 +68,7 @@ int main(int argc,char** argv) {
             sh4::Ctx c{};
             for(unsigned r=0;r<16;++r) c.r[r]=trial<64?edges[(trial+r)%8]:random();
             if(trial<64) { c.r[1]=edges[trial/8]; c.r[2]=edges[trial%8]; }
-            if(block>=integer_blocks){
+            if(block>=integer_blocks && block<flow_blocks){
                 const uint32_t addr=data_base+4+4*(trial%14);
                 const uint16_t first=words[0];
                 const unsigned n=(first>>8)&15,m=(first>>4)&15;
@@ -55,26 +80,33 @@ int main(int argc,char** argv) {
                 ram[k]=uint8_t(trial<64?edges[(trial+k)%8]:random());
                 mem.write8(data_base+k,ram[k]);
             }
+            if(block>=flow_blocks){
+                c.r[1]=base+0x40+2*(trial%32);
+                c.r[2]=trial&1?uint32_t(-16):uint32_t(16);
+                c.r[3]=base+0x100+2*(trial%32);
+            }
             c.t=trial&1; c.sr=c.t; c.pc=base; c.next_event=UINT64_MAX;
+            c.pr=base+0x80+2*(trial%32);
+            c.cycles=(trial&1)?uint64_t(0xffffffff)-trial%4:0;
             auto before=c;
             devinterp::Options opts;
             opts.call_translated=false;
-            // Straight-line code has no return instruction: stop exactly at the
-            // instruction budget, then verify the resulting guest PC.
+            // Stop at the basic-block instruction budget; never execute the branch target.
             opts.max_instructions=words.size();
             devinterp::Stats stats;
-            const auto stop=devinterp::run(c,mem,base+uint32_t(words.size()*2),opts,&stats);
+            const auto stop=devinterp::run(c,mem,0x8c030000,opts,&stats);
             if(stop!=devinterp::Stop::StepLimit || stats.instructions!=words.size() ||
-               c.pc!=base+uint32_t(words.size()*2) || c.cycles!=words.size() || stats.native_calls!=0) {
+               (block<flow_blocks && c.pc!=base+uint32_t(words.size()*2)) ||
+               c.cycles<before.cycles+words.size() || c.cycles>before.cycles+words.size()+1 || stats.native_calls!=0) {
                 std::cerr<<"Interpreter failed at case "<<count<<" pc=0x"<<std::hex<<c.pc
                          <<" steps="<<std::dec<<stats.instructions<<" cycles="<<c.cycles<<"\n";return 1;
             }
             out<<std::dec<<words.size()<<std::hex;
             for(auto w:words)out<<' '<<w;
             for(auto v:before.r)out<<' '<<v;
-            out<<' '<<before.t;
+            out<<' '<<before.t<<' '<<before.pc<<' '<<before.pr;
             for(auto v:c.r)out<<' '<<v;
-            out<<' '<<c.t<<' '<<std::setfill('0');
+            out<<' '<<c.t<<' '<<c.pc<<' '<<c.pr<<' '<<before.cycles<<' '<<c.cycles<<' '<<std::setfill('0');
             for(auto v:ram)out<<std::setw(2)<<unsigned(v);
             out<<' ';
             for(unsigned k=0;k<ram.size();++k)out<<std::setw(2)<<unsigned(mem.read8(data_base+k));
@@ -82,7 +114,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=122*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=156*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     return out?0:1;
 }

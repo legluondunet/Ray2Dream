@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Experimental straight-line SH-4 integer blocks. No game code or runtime integration.
+// Experimental SH-4 basic blocks, including terminal branches. No game code or runtime integration.
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, Value, condcodes::IntCC};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -7,12 +7,15 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-type State = [u32; 17]; // R0..R15, cached T. Explicit ABI, not a Ctx cast.
+type State = [u32; 19]; // R0..R15, cached T, PC, PR. Explicit ABI, not a Ctx cast.
+const T:usize=16;
+const PC:usize=17;
+const PR:usize=18;
 const RAM_BASE:u32=0x8c020000;
 const RAM_SIZE:usize=64;
 type Ram=[u8;RAM_SIZE];
 #[repr(C)]
-struct Machine { regs:State, ram:Ram, fault:u32 }
+struct Machine { regs:State, ram:Ram, fault:u32, cycles:u64 }
 type Native=unsafe extern "C" fn(*mut Machine);
 fn ram_offset(addr:u32,width:u32)->Option<usize>{
     if !matches!(width,1|2|4){return None;}
@@ -40,7 +43,7 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool) }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr }
 fn decode(w: u16) -> Result<Op,String> {
     use Op::*;
     let op = match w {
@@ -58,7 +61,7 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2000 => Store(1,false), 0x2001 => Store(2,false), 0x2002 => Store(4,false),
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
-                    0x4010 => Dt, 0x0029 => MovT,
+                    0x4010 => Dt, 0x0029 => MovT, 0x002a => StsPr, 0x402a => LdsPr,
                     0x4000 => Shll, 0x4001 => Shlr, 0x4021 => Shar,
                     _ => return Err(format!("unsupported SH-4 word {w:04x}")),
                 }
@@ -66,6 +69,71 @@ fn decode(w: u16) -> Result<Op,String> {
         }
     };
     Ok(op)
+}
+#[derive(Clone,Copy,Debug)]
+enum Branch { Cond{on_t:bool,delayed:bool}, Relative{link:bool}, Register{relative:bool,link:bool}, Return }
+impl Branch {
+    fn delayed(self)->bool { !matches!(self, Self::Cond{delayed:false,..}) }
+}
+fn branch(w:u16)->Option<Branch>{
+    use Branch::*;
+    match w&0xff00 {
+        0x8900=>return Some(Cond{on_t:true,delayed:false}),
+        0x8b00=>return Some(Cond{on_t:false,delayed:false}),
+        0x8d00=>return Some(Cond{on_t:true,delayed:true}),
+        0x8f00=>return Some(Cond{on_t:false,delayed:true}),
+        _=>{}
+    }
+    match w&0xf000 {
+        0xa000=>return Some(Relative{link:false}),
+        0xb000=>return Some(Relative{link:true}),
+        _=>{}
+    }
+    if w==0x000b{return Some(Return);}
+    match w&0xf0ff {
+        0x0023=>Some(Register{relative:true,link:false}),
+        0x0003=>Some(Register{relative:true,link:true}),
+        0x402b=>Some(Register{relative:false,link:false}),
+        0x400b=>Some(Register{relative:false,link:true}),
+        _=>None
+    }
+}
+fn add_cycles(b:&mut FunctionBuilder,p:Value,count:Value){
+    let off=std::mem::offset_of!(Machine,cycles) as i32;
+    let old=b.ins().load(types::I64,MemFlags::new(),p,off);
+    let next=b.ins().iadd(old,count);
+    b.ins().store(MemFlags::new(),next,p,off);
+}
+fn branch_target(b:&mut FunctionBuilder,p:Value,pc:Value,w:u16,op:Branch)->Value{
+    use Branch::*;
+    let next=b.ins().iadd_imm(pc,4);
+    // Capture condition/target before the delay slot. Calls publish PR before that slot.
+    match op {
+        Cond{on_t,delayed}=>{
+            let t=get(b,p,T);
+            let take=b.ins().icmp_imm(if on_t{IntCC::NotEqual}else{IntCC::Equal},t,0);
+            let dest=b.ins().iadd_imm(next,(w as u8 as i8 as i64)*2);
+            let fall=b.ins().iadd_imm(pc,if delayed{4}else{2});
+            if !delayed{
+                let extra=b.ins().uextend(types::I64,take);
+                add_cycles(b,p,extra);
+            }
+            b.ins().select(take,dest,fall)
+        }
+        Relative{link}=>{
+            let disp=(((w<<4) as i16)>>4) as i64;
+            let dest=b.ins().iadd_imm(next,disp*2);
+            if link{put(b,p,PR,next);}
+            dest
+        }
+        Register{relative,link}=>{
+            let target=get(b,p,((w>>8)&15)as usize);
+            let dest=if relative{b.ins().iadd(next,target)}else{target};
+            if link{put(b,p,PR,next);}
+            dest
+        }
+        Return=>get(b,p,PR),
+    }
 }
 fn get(b: &mut FunctionBuilder, p: Value, r: usize) -> Value {
     b.ins().load(types::I32, MemFlags::new(), p, (r*4) as i32)
@@ -76,7 +144,21 @@ fn put(b: &mut FunctionBuilder, p: Value, r: usize, v: Value) {
 fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, write_id:FuncId) -> Result<FuncId, Box<dyn std::error::Error>> {
     use Op::*;
     if words.is_empty() || words.len() > 64 { return Err("invalid block length".into()); }
-    let decoded: Vec<_> = words.iter().map(|&w| decode(w)).collect::<Result<_,_>>()?;
+    // A block may end in a single control transfer, with its one delay slot if required.
+    // Reject malformed blocks before declaring any native function.
+    let mut decoded=Vec::with_capacity(words.len());
+    let mut terminal=false;
+    for (i,&w) in words.iter().enumerate(){
+        if let Some(op)=branch(w){
+            if terminal || i+(if op.delayed(){2}else{1})!=words.len(){
+                return Err("branch must terminate the block with exactly its required slot".into());
+            }
+            terminal=true;
+            decoded.push(None);
+        }else{
+            decoded.push(Some(decode(w)?));
+        }
+    }
     let mut ctx = module.make_context();
     let ptr = module.target_config().pointer_type();
     ctx.func.signature.params.push(AbiParam::new(ptr));
@@ -91,7 +173,17 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
     b.switch_to_block(entry);
     b.seal_block(entry);
     let p = b.block_params(entry)[0];
-    for (&word, op) in words.iter().zip(decoded) {
+    let start_pc=get(&mut b,p,PC);
+    let mut exit_pc=None;
+    for (i,(&word, op)) in words.iter().zip(decoded).enumerate() {
+        let pc=b.ins().iadd_imm(start_pc,(i*2) as i64);
+        put(&mut b,p,PC,pc);
+        let one=b.ins().iconst(types::I64,1);
+        add_cycles(&mut b,p,one);
+        let Some(op)=op else{
+            exit_pc=Some(branch_target(&mut b,p,pc,word,branch(word).unwrap()));
+            continue;
+        };
         let n = ((word >> 8)&15) as usize;
         let m = ((word >> 4)&15) as usize;
         let imm = word as u8 as i8 as i64;
@@ -103,7 +195,9 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
             Mov => x, Add => b.ins().iadd(a,x), Sub => b.ins().isub(a,x),
             And => b.ins().band(a,x), Or => b.ins().bor(a,x), Xor => b.ins().bxor(a,x),
             Not => b.ins().bnot(x), Neg => b.ins().ineg(x),
-            MovT => get(&mut b,p,16),
+            MovT => get(&mut b,p,T),
+            StsPr => get(&mut b,p,PR),
+            LdsPr => { let v=get(&mut b,p,n); put(&mut b,p,PR,v); continue; },
             Load(width,inc)=>{
                 let w=b.ins().iconst(types::I32,width as i64);
                 let call=b.ins().call(rd,&[p,x,w]);
@@ -163,6 +257,8 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
         };
         put(&mut b,p,n,v);
     }
+    let final_pc=exit_pc.unwrap_or_else(||b.ins().iadd_imm(start_pc,(words.len()*2) as i64));
+    put(&mut b,p,PC,final_pc);
     b.ins().return_(&[]);
     b.switch_to_block(fault_exit);b.seal_block(fault_exit);b.ins().return_(&[]);
     b.finalize();
@@ -170,7 +266,7 @@ fn compile(module: &mut JITModule, words: &[u16], index: usize, read_id:FuncId, 
     Ok(id)
 }
 
-struct Case {words:Vec<u16>,input:State,expected:State,ram_in:Ram,ram_out:Ram}
+struct Case {words:Vec<u16>,input:State,expected:State,cycles_in:u64,cycles_out:u64,ram_in:Ram,ram_out:Ram}
 fn parse_ram(s:&str)->Result<Ram,Box<dyn std::error::Error>>{
     if s.len()!=RAM_SIZE*2 || !s.is_ascii(){return Err("invalid RAM encoding".into());}
     let mut ram=[0;RAM_SIZE];
@@ -187,15 +283,17 @@ fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
         if !(1..=64).contains(&n) { return Err("invalid word count".into()); }
         let mut words=Vec::with_capacity(n);
         for _ in 0..n { words.push(u16::from_str_radix(it.next().ok_or("missing word")?,16)?); }
-        let mut input=[0;17];
-        let mut expected=[0;17];
+        let mut input=[0;19];
+        let mut expected=[0;19];
         for v in input.iter_mut().chain(expected.iter_mut()) {
             *v=u32::from_str_radix(it.next().ok_or("missing state")?,16)?;
         }
+        let cycles_in=u64::from_str_radix(it.next().ok_or("missing input cycles")?,16)?;
+        let cycles_out=u64::from_str_radix(it.next().ok_or("missing output cycles")?,16)?;
         let ram_in=parse_ram(it.next().ok_or("missing input RAM")?)?;
         let ram_out=parse_ram(it.next().ok_or("missing output RAM")?)?;
         if it.next().is_some() || input[16]>1 || expected[16]>1 { return Err("invalid oracle row".into()); }
-        cases.push(Case{words,input,expected,ram_in,ram_out});
+        cases.push(Case{words,input,expected,cycles_in,cycles_out,ram_in,ram_out});
     }
     if cases.is_empty() || cases.len()>100_000 { return Err("invalid oracle count".into()); }
     Ok(cases)
@@ -228,22 +326,22 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     println!("Compiled {} unique blocks in {:.3} ms", ids.len(),start.elapsed().as_secs_f64()*1000.);
     let start=Instant::now();
     for (i,c) in cases.iter().enumerate() {
-        let mut state=Machine{regs:c.input,ram:c.ram_in,fault:0};
+        let mut state=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in};
         let f:Native=unsafe { std::mem::transmute(module.get_finalized_function(ids[&c.words])) };
         unsafe{f(&mut state);}
-        if state.regs!=c.expected || state.ram!=c.ram_out || state.fault!=0{
-            return Err(format!("case {i} words {:04x?}: got {:08x?}, expected {:08x?}, RAM match={}, fault={}",c.words,state.regs,c.expected,state.ram==c.ram_out,state.fault).into());
+        if state.regs!=c.expected || state.ram!=c.ram_out || state.cycles!=c.cycles_out || state.fault!=0{
+            return Err(format!("case {i} words {:04x?}: got {:08x?}, expected {:08x?}, RAM match={}, cycles={}/{}, fault={}",c.words,state.regs,c.expected,state.ram==c.ram_out,state.cycles,c.cycles_out,state.fault).into());
         }
     }
-    println!("PASS: {} register/T/RAM comparisons in {:.3} ms",cases.len(),start.elapsed().as_secs_f64()*1000.);
+    println!("PASS: {} register/T/PC/PR/cycles/RAM comparisons in {:.3} ms",cases.len(),start.elapsed().as_secs_f64()*1000.);
     for(id,reg)in[(rf,2),(wf,1)]{
         let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(id))};
         for addr in [0,RAM_BASE-1,RAM_BASE+61,RAM_BASE+64,u32::MAX]{
-            let mut s=Machine{regs:[0;17],ram:[0xa5;RAM_SIZE],fault:0};
+            let mut s=Machine{regs:[0;19],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
             s.regs[reg]=addr;
             let before=s.regs;
             unsafe{f(&mut s);}
-            if s.fault!=1 || s.regs!=before || s.ram!=[0xa5;RAM_SIZE]{
+            if s.fault!=1 || s.regs!=before || s.ram!=[0xa5;RAM_SIZE] || s.cycles!=1{
                 return Err("invalid guest memory access did not stop block safely".into());
             }
         }
@@ -251,16 +349,22 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     println!("PASS: 10 out-of-range RAM accesses stopped without writeback or subsequent instruction");
     if compile(&mut module,&[0xffff],ids.len()+2,read_id,write_id).is_ok() { return Err("unsupported opcode accepted".into()); }
     println!("PASS: unsupported opcode rejected");
+    for words in [&[0xa000][..],&[0xa000,0x8900][..],&[0x8900,0x0009][..],&[0xa000,0x0009,0x0009][..]]{
+        if compile(&mut module,words,ids.len()+3,read_id,write_id).is_ok(){
+            return Err("malformed branch block accepted".into());
+        }
+    }
+    println!("PASS: 4 malformed branch/slot blocks rejected");
     Ok(())
 }
 fn self_test() -> Vec<Case> {
-    let mut input=[0;17]; input[1]=0x7fff_ffff; input[2]=1;
+    let mut input=[0;19]; input[1]=0x7fff_ffff; input[2]=1; input[PC]=0x8c010000;
     let mut expected=input;
     expected[1]=0x8000_0000; expected[3]=0xffff_ff80; expected[16]=1; expected[4]=1;
     vec![Case{words:vec![0x312c,0xe380,0x4310,0x7301,0x73ff,0x3317,0x0018,0x0429,0x0009],input,expected:{
         // e380: -128; dt: -129; +1 then -1 => -129; SETT overrides comparison.
-        expected[3]=0xffff_ff7f; expected
-    },ram_in:[0;RAM_SIZE],ram_out:[0;RAM_SIZE]}]
+        expected[3]=0xffff_ff7f; expected[PC]=input[PC]+18; expected
+    },cycles_in:0xffff_fffc,cycles_out:0x1_0000_0005,ram_in:[0;RAM_SIZE],ram_out:[0;RAM_SIZE]}]
 }
 fn main() -> Result<(),Box<dyn std::error::Error>> {
     let arg=std::env::args().nth(1);
