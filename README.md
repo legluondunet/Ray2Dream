@@ -1,6 +1,12 @@
 # Ray2Dream
 
-Experimental native static recompilation of Rayman 2: The Great Escape (Dreamcast) for Windows and Linux x86-64. The current milestone is a developer diagnostic tool, not a playable port.
+Experimental native static recompilation of Rayman 2: The Great Escape (Dreamcast) for Windows and Linux x86-64. The CHD probe below is the original prototype. The native runtime is being migrated to a public local-recompilation distribution.
+
+## Public distribution (migration in progress)
+
+Ray2Dream project code is GPL-2.0-only. Third-party components retain their own free-software licenses. The public Windows/Linux launcher is built without game data; the player supplies their own original CHD and performs static recompilation locally. No original game data or generated game executable should be committed or uploaded to Actions.
+
+The [public native-build workflow](https://github.com/legluondunet/Ray2Dream/actions/workflows/native-build.yml) expects the `native/` source tree, currently prepared for import. It requires no private source or game secrets. It packages the launcher and corresponding source, not a precompiled copy of Rayman 2. First launch currently requires the local development toolchain. The old CHD probe remains available below.
 
 ## Goals
 
