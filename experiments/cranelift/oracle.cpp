@@ -56,6 +56,8 @@ int main(int argc,char** argv) {
     blocks.push_back({0x000b,0x032a});
     // Extra straight-line prefix cases verify control decisions after ALU changes.
     blocks.push_back({0x3120,0x8902});
+    blocks.push_back({0x3110,0x8902});
+    blocks.push_back({0x0018,0x8d00,0x0008});
     blocks.push_back({0x0008,0x8f02,0x0018});
     blocks.push_back({0x432a,0x000b,0x7101});
     blocks.push_back({0x432a,0x042a});
