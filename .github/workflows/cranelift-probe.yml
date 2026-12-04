@@ -40,7 +40,7 @@ jobs:
         run: |
           cmake -S experiments/cranelift -B oracle-build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build oracle-build --target sh4-oracle --parallel 3
-          ./oracle-build/sh4-oracle oracle.txt
+          ./oracle-build/sh4-oracle oracle.txt programs.txt
       - name: Generate Windows interpreter reference
         if: runner.os == 'Windows'
         shell: msys2 {0}
@@ -48,7 +48,7 @@ jobs:
           set -e
           cmake -S experiments/cranelift -B oracle-build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build oracle-build --target sh4-oracle --parallel 3
-          ./oracle-build/sh4-oracle.exe oracle.txt
+          ./oracle-build/sh4-oracle.exe oracle.txt programs.txt
       - name: Rust toolchain (build runner only)
         shell: bash
         run: rustup toolchain install stable --profile minimal
@@ -61,7 +61,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then probe="$probe.exe"; fi
           "$probe" --self-test
           "$probe" oracle.txt | tee probe-report.txt
-          "$probe" --aot-validate oracle.txt | tee -a probe-report.txt
+          "$probe" --aot-validate oracle.txt programs.txt | tee -a probe-report.txt
           cargo +stable metadata --format-version 1 --manifest-path experiments/cranelift/Cargo.toml > cargo-metadata.json
       - name: Upload experiment results (no combined binary pending license review)
         uses: actions/upload-artifact@v4

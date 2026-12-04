@@ -20,6 +20,7 @@ type Read=unsafe extern "C" fn(*mut Machine,u32,u32)->u32;
 type Write=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
 type Native=unsafe extern "C" fn(*mut Machine,Read,Write);
 mod aot;
+mod dispatch;
 fn ram_offset(addr:u32,width:u32)->Option<usize>{
     if !matches!(width,1|2|4){return None;}
     let offset=addr.checked_sub(RAM_BASE)? as usize;
@@ -371,11 +372,11 @@ fn self_test() -> Vec<Case> {
 }
 fn main() -> Result<(),Box<dyn std::error::Error>> {
     let args:Vec<String>=std::env::args().collect();
-    if args.get(1).map(String::as_str)==Some("--aot-validate") && args.len()==3{
-        return aot::validate(&args[2]);
+    if args.get(1).map(String::as_str)==Some("--aot-validate") && args.len()==4{
+        return aot::validate(&args[2],&args[3]);
     }
-    if args.get(1).map(String::as_str)==Some("--aot-reload") && args.len()==5{
-        return aot::reload(&args[2],&args[3],&args[4]);
+    if args.get(1).map(String::as_str)==Some("--aot-reload") && args.len()==6{
+        return aot::reload(&args[2],&args[3],&args[4],&args[5]);
     }
     let arg=args.get(1).cloned();
     if arg.as_deref()==Some("--help") {

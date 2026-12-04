@@ -8,7 +8,7 @@
 #include <iomanip>
 #include <vector>
 int main(int argc,char** argv) {
-    if(argc!=2) return 2;
+    if(argc!=3) return 2;
     std::ofstream out(argv[1]);
     if(!out) return 2;
     using namespace dream;
@@ -118,5 +118,62 @@ int main(int argc,char** argv) {
     }
     if(count!=156*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
-    return out?0:1;
+    if(!out)return 1;
+    std::ofstream programs(argv[2]);
+    if(!programs)return 2;
+    // Four complete synthetic programs. The final one is evaluated after a guarded patch.
+    // 0: counted loop; 1: call / return; 2: memory + indirect jump; 3: patched immediate.
+    const std::vector<std::vector<uint16_t>> images={
+        {0xe000,0x7011,0x4110,0x8bfc,0x0009},
+        {0xe005,0xb003,0x7001,0xa004,0x0009,0x0009,0x7002,0x000b,0x7004},
+        {0x2102,0x6212,0x432b,0x7201,0xa000,0x0009,0x7202},
+        {0xe003,0x7010,0x0009}
+    };
+    // Note: normal completion is by instruction budget-independent forward transfer or
+    // reaching the end via a final BRA with NOP. The interpreter stops on branch to sentinel.
+    size_t program_count=0;
+    for(size_t image=0;image<images.size();++image){
+        auto original=images[image];
+        // Add an explicit terminal jump to the end sentinel to make the interpreter stop.
+        original.push_back(0xa000);original.push_back(0x0009);
+        auto evaluated=original;
+        if(image==3){
+            if(evaluated[0]!=0xe003)return 1;
+            evaluated[0]=0xe007;
+        }
+        const uint32_t end=base+uint32_t(original.size()*2);
+        for(size_t i=0;i<evaluated.size();++i)mem.write16(base+uint32_t(i*2),evaluated[i]);
+        for(unsigned trial=0;trial<128;++trial){
+            sh4::Ctx ctx{};
+            for(auto& v:ctx.r)v=random();
+            ctx.r[1]=image==0?1+trial%32:data_base+4*(trial%16);
+            ctx.r[3]=base+12;
+            ctx.pc=base;ctx.pr=base+0x100;ctx.t=trial&1;ctx.sr=ctx.t;
+            ctx.next_event=UINT64_MAX;ctx.cycles=0xfffffff0ull+trial;
+            std::array<uint8_t,64> ram{};
+            for(unsigned k=0;k<ram.size();++k){ram[k]=uint8_t(random());mem.write8(data_base+k,ram[k]);}
+            const auto before=ctx;
+            devinterp::Options opts;opts.call_translated=false;opts.max_instructions=4096;
+            devinterp::Stats stats;
+            const auto stop=devinterp::run(ctx,mem,end,opts,&stats);
+            if(stop!=devinterp::Stop::Returned||stats.native_calls!=0){
+                std::cerr<<"Program oracle failed "<<image<<" trial "<<trial<<"\n";return 1;
+            }
+            // Returned from BRA-to-sentinel leaves interpreter PC on the branch itself.
+            // Normalize to the actual architectural next PC, as in the dispatcher.
+            ctx.pc=end;
+            programs<<std::dec<<original.size()<<std::hex;
+            for(auto w:original)programs<<' '<<w;
+            for(auto v:before.r)programs<<' '<<v;
+            programs<<' '<<before.t<<' '<<before.pc<<' '<<before.pr;
+            for(auto v:ctx.r)programs<<' '<<v;
+            programs<<' '<<ctx.t<<' '<<ctx.pc<<' '<<ctx.pr<<' '<<before.cycles<<' '<<ctx.cycles<<' '<<std::setfill('0');
+            for(auto v:ram)programs<<std::setw(2)<<unsigned(v);
+            programs<<' ';
+            for(unsigned k=0;k<ram.size();++k)programs<<std::setw(2)<<unsigned(mem.read8(data_base+k));
+            programs<<'\n';++program_count;
+        }
+    }
+    std::cout<<"Generated "<<program_count<<" complete program reference cases\n";
+    return programs&&program_count==512?0:1;
 }
