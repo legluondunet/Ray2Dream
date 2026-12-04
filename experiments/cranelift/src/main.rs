@@ -7,8 +7,8 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const STATE_WORDS:usize=37;
-type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR.
+const STATE_WORDS:usize=53;
+type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15.
 const T:usize=16;
 const PC:usize=17;
 const PR:usize=18;

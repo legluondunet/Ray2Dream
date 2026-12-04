@@ -69,12 +69,20 @@ int main(int argc,char** argv) {
         for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
     blocks.push_back({0xf08d,0xf19d,0xf010,0xf014,0x0229,0xf01d,0xf30d});
     blocks.push_back({0xf19d,0xf24d,0xf12c,0xf150,0xf15d,0xf06d});
-    // 156 existing + 51 FPU blocks, 128 contexts per block.
+    const size_t vector_blocks=blocks.size();
+    for(uint16_t word:{0xf02d,0xf03d})for(uint16_t n:{0,7,15})
+        blocks.push_back({uint16_t(word|(n<<8))});
+    for(uint16_t n=0;n<16;++n)blocks.push_back({uint16_t(0xf0ed|(n<<8))});
+    for(uint16_t n:{0,4,8,12})blocks.push_back({uint16_t(0xf1fd|(n<<8))});
+    blocks.push_back({0xf02d,0xf03d,0xf10d,0xf11d});
+    blocks.push_back({0xf1fd,0xf1ed,0xf32c,0xf33d});
+    // 207 existing + 28 conversion/vector blocks, 128 contexts per block.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
         for(float v:c.fr)dst<<' '<<std::bit_cast<uint32_t>(v);
         dst<<' '<<c.fpul<<' '<<c.fpscr;
+        for(float v:c.xf)dst<<' '<<std::bit_cast<uint32_t>(v);
     };
     size_t count=0;
     for(size_t block=0;block<blocks.size();++block) {
@@ -122,6 +130,19 @@ int main(int argc,char** argv) {
                     }
                 }else{for(unsigned j=0;j<16;++j)c.fr[j]=float(j+1);}
             }
+            if(block>=vector_blocks){
+                constexpr uint32_t int_edges[]={0,1,0xffffffff,0x7fffffffu,0x80000000u,0x01000001u,0xfeffffffu,0x01000003u};
+                constexpr uint32_t trunc_edges[]={0,0x80000000u,0x3fc00000u,0xbfc00000u,0x4effffffu,0x4f000000u,0xcf000000u,0xcf000001u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u,0x3f7fffffu,0xbf7fffffu,0x00000001u,0x80000001u};
+                for(unsigned j=0;j<16;++j){
+                    c.fr[j]=float(int32_t(random()%8193)-4096)*0.125f;
+                    c.xf[j]=float(int32_t(random()%8193)-4096)*0.125f;
+                }
+                c.fpul=trial<64?int_edges[trial%8]:random();
+                if(words.size()==1&&(words[0]&0xf0ff)==0xf03d){
+                    const unsigned n=(words[0]>>8)&15;
+                    c.fr[n]=trial<64?std::bit_cast<float>(trunc_edges[trial%16]):float(int32_t(random()%1000000)-500000)*0.125f;
+                }
+            }
             auto before=c;
             devinterp::Options opts;
             opts.call_translated=false;
@@ -149,7 +170,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=207*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=235*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

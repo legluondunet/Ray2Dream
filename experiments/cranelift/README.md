@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 07
+# SH-4 / Cranelift feasibility experiment 08
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -25,3 +25,7 @@ Prototype 05 passed 19,968 JIT and 19,968 AOT cases per OS, including cross-proc
 ## Prototype 07: initial FPU lowering
 
 Prototype 06 passed 20,480 AOT comparisons per OS, including 512 complete programs. Prototype 07 adds 51 FPU blocks (6,528 differential cases): single-precision add/sub/mul/div/sqrt, ordered comparisons, moves, sign/absolute-value bit operations, constants and FPUL transfers. All tests now compare the exact 16 FR bit patterns and FPUL/FPSCR, as well as previous state. Finite arithmetic operands are bounded normal numbers or zero; comparisons and bitwise operations also cover signed zero, infinity and quiet NaN. This is intentionally restricted to FPSCR=0 with the default host floating-point environment. Seven unsupported FPSCR settings must stop without modifying the FPU state or executing subsequent instructions. Double precision, alternate banks, DN/RM, conversions, vector operations and exception flags are not implemented. The cache ABI version is bumped because the state layout changes. CI retains the previous full-program tests and both JIT/AOT comparisons. No game code involved.
+
+## Prototype 08: conversions and vector math
+
+Prototype 07b passed 27,008 AOT comparisons per OS. This adds 28 blocks (3,584 cases) for FLOAT, FTRC, FIPR and FTRV, including all 16 vector-index combinations for FIPR and all four FTRV destinations. The synthetic state adds the 16 XF registers and compares them bitwise. FTRC saturates signed conversion and explicitly handles NaN. Vector calculations use double products and left-to-right accumulation, then round to binary32 once, matching the existing interpreter helpers. Matrix inputs are column-major and snapshotted before any writes. Test vectors include signed integers around conversion limits, signed zero, infinity, NaN and deterministic finite vectors. FPSCR=0 remains mandatory; this does not implement full double precision SH-4, FMA, FSCA, FPSCR bank switching or exception semantics. Cache version bumped for the new ABI. Previous test programs remain enabled; no game code involved.

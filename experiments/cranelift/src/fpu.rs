@@ -7,19 +7,40 @@ use cranelift_codegen::ir::{types,Block,InstBuilder,MemFlags,Value,condcodes::{F
 pub(super) const FR:usize=19;
 const FPUL:usize=35;
 pub(super) const FPSCR:usize=36;
+const XF:usize=37;
 #[derive(Clone,Copy,Debug)]
-pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds}
+pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds,Float,Trc,Ipr,Trv}
 pub(super) fn decode(w:u16)->Result<Op,String>{
     use self::Op::*;
+    if w&0xf3ff==0xf1fd{return Ok(Trv);}
     Ok(match w&0xf00f{
         0xf000=>Add,0xf001=>Sub,0xf002=>Mul,0xf003=>Div,
         0xf004=>Eq,0xf005=>Gt,0xf00c=>Mov,
         _=>match w&0xf0ff{
             0xf04d=>Neg,0xf05d=>Abs,0xf06d=>Sqrt,
             0xf08d=>Zero,0xf09d=>One,0xf00d=>Sts,0xf01d=>Lds,
+            0xf02d=>Float,0xf03d=>Trc,0xf0ed=>Ipr,
             _=>return Err(format!("unsupported FPU word {w:04x}")),
         }
     })
+}
+fn read_double(b:&mut FunctionBuilder,p:Value,index:usize)->Value{
+    let bits=get(b,p,index);
+    let single=b.ins().bitcast(types::F32,MemFlags::new(),bits);
+    b.ins().fpromote(types::F64,single)
+}
+fn write_double(b:&mut FunctionBuilder,p:Value,index:usize,v:Value){
+    let single=b.ins().fdemote(types::F32,v);
+    let bits=b.ins().bitcast(types::I32,MemFlags::new(),single);
+    put(b,p,index,bits);
+}
+fn dot4(b:&mut FunctionBuilder,a:[Value;4],x:[Value;4])->Value{
+    let mut acc=b.ins().fmul(a[0],x[0]);
+    for i in 1..4{
+        let product=b.ins().fmul(a[i],x[i]);
+        acc=b.ins().fadd(acc,product);
+    }
+    acc
 }
 pub(super) fn emit(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op,exit:Block){
     use self::Op::*;
@@ -42,6 +63,41 @@ pub(super) fn emit(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op,exit:Blo
         One=>b.ins().iconst(types::I32,0x3f800000),
         Sts=>get(b,p,FPUL),
         Lds=>{put(b,p,FPUL,a);return;}
+        Float=>{
+            let src=get(b,p,FPUL);
+            let result=b.ins().fcvt_from_sint(types::F32,src);
+            b.ins().bitcast(types::I32,MemFlags::new(),result)
+        }
+        Trc=>{
+            let af=b.ins().bitcast(types::F32,MemFlags::new(),a);
+            // Cranelift saturates signed conversions; override NaN (normally zero)
+            // to match the Dream-Recomp negative-overflow pattern.
+            let converted=b.ins().fcvt_to_sint_sat(types::I32,af);
+            let nan=b.ins().fcmp(FloatCC::Unordered,af,af);
+            let min=b.ins().iconst(types::I32,i32::MIN as i64);
+            let result=b.ins().select(nan,min,converted);
+            put(b,p,FPUL,result);return;
+        }
+        Ipr=>{
+            // FIPR packs both vector indices into the raw n nibble.
+            let dst=n&12;
+            let src=(n&3)*4;
+            let lhs=std::array::from_fn(|i|read_double(b,p,FR+dst+i));
+            let rhs=std::array::from_fn(|i|read_double(b,p,FR+src+i));
+            let result=dot4(b,lhs,rhs);
+            write_double(b,p,FR+dst+3,result);return;
+        }
+        Trv=>{
+            let dst=n&12;
+            // Snapshot input vector before writing any output. XF is column-major.
+            let input=std::array::from_fn(|i|read_double(b,p,FR+dst+i));
+            let result:[Value;4]=std::array::from_fn(|row|{
+                let matrix=std::array::from_fn(|col|read_double(b,p,XF+row+4*col));
+                dot4(b,matrix,input)
+            });
+            for(i,v)in result.into_iter().enumerate(){write_double(b,p,FR+dst+i,v);}
+            return;
+        }
         _=>{
             let af=b.ins().bitcast(types::F32,MemFlags::new(),a);
             let xf=b.ins().bitcast(types::F32,MemFlags::new(),x);
