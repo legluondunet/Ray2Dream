@@ -117,7 +117,7 @@ pub(super) fn validate(programs:&[Program],mapped:&BTreeMap<Vec<u16>,Mmap>)->Res
        patch(&mut words,0,0xe003,0xa000).is_ok(){
         return Err("invalid patch accepted".into());
     }
-    if split(&[0x8901,0xa000,0x0009,0x0009],BASE).is_ok()||
+    if split(&[0x8900,0xa000,0x0009,0x0009],BASE).is_ok()||
        split(&[0xa000],BASE).is_ok(){
         return Err("malformed program accepted".into());
     }
