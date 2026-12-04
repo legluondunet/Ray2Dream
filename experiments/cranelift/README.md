@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 09
+# SH-4 / Cranelift feasibility experiment 10
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -33,3 +33,7 @@ Prototype 07b passed 27,008 AOT comparisons per OS. This adds 28 blocks (3,584 c
 ## Prototype 09: double precision
 
 Prototype 08 passed 30,592 AOT comparisons per OS. Prototype 09 adds 34 test blocks (4,352 cases) with FPSCR.PR as the only enabled mode bit. The same lowered blocks choose single or double precision at runtime for supported instructions: FADD, FSUB, FMUL, FDIV, FCMP/EQ, FCMP/GT, FSQRT, FLOAT, FTRC. FCNVSD/FCNVDS require PR-only mode and even register numbers. Double register pairs use the high word first, as in Dream-Recomp. Tests cover register aliasing, signed zero, NaN comparison and conversion saturation, exact rounding boundaries, infinity and mixed sequences. Unsupported modes and odd-register double operations exit with a fault; eight negative guard cases are exercised. This is not full FPSCR support; mode switching, SZ pair moves, RM/DN and exception flags remain unimplemented. No change to the synthetic state layout or game engine.
+
+## Prototype 10: integer instruction coverage
+
+Prototype 09 passed 34,944 AOT comparisons per OS. Prototype 10 adds 25 integer instruction forms: SWAP.B/W, XTRCT, four signed/unsigned extensions, CMP/EQ immediate, CMP/PZ and CMP/PL, four immediate logical operations, six fixed shifts, SHAL and four rotates. 92 new blocks give 11,776 differential cases, for 46,208 individual blocks plus 512 full-program comparisons per OS. CI additionally compares the actual Rust decoder against the actual C++ decoder on all 65,536 possible words; expected results are 94/209 fully recognized SH-4 forms, 29,496/59,001 valid encodings, zero invalid or SH-4A-only encodings accepted. Decoder coverage is not execution coverage, does not account for unsupported CPU/FPU modes and is not a game-playability percentage. No change to the state layout or game engine.

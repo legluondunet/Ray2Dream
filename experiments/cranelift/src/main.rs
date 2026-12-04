@@ -49,10 +49,14 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op) }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool) }
 fn decode(w: u16) -> Result<Op,String> {
     use Op::*;
     if w&0xf000==0xf000{return fpu::decode(w).map(Fpu);}
+    match w&0xff00 {
+        0x8800=>return Ok(EqI),0xc800=>return Ok(TstI),0xc900=>return Ok(AndI),
+        0xca00=>return Ok(XorI),0xcb00=>return Ok(OrI),_=>{}
+    }
     let op = match w {
         0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT,
         _ => match w & 0xf000 {
@@ -62,14 +66,21 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2009 => And, 0x200b => Or, 0x200a => Xor,
                 0x6007 => Not, 0x600b => Neg, 0x3000 => Eq,
                 0x3002 => Hs, 0x3003 => Ge, 0x3006 => Hi, 0x3007 => Gt,
-                0x2008 => Tst,
+                0x2008 => Tst, 0x200d=>Xtrct,
+                0x6008=>SwapB,0x6009=>SwapW,0x600c=>Ext(8,false),0x600d=>Ext(16,false),
+                0x600e=>Ext(8,true),0x600f=>Ext(16,true),
                 0x6000 => Load(1,false), 0x6001 => Load(2,false), 0x6002 => Load(4,false),
                 0x6004 => Load(1,true), 0x6005 => Load(2,true), 0x6006 => Load(4,true),
                 0x2000 => Store(1,false), 0x2001 => Store(2,false), 0x2002 => Store(4,false),
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
                     0x4010 => Dt, 0x0029 => MovT, 0x002a => StsPr, 0x402a => LdsPr,
-                    0x4000 => Shll, 0x4001 => Shlr, 0x4021 => Shar,
+                    0x4000|0x4020 => Shll, 0x4001 => Shlr, 0x4021 => Shar,
+                    0x4011=>Pz,0x4015=>Pl,
+                    0x4008=>Shift(2,true),0x4018=>Shift(8,true),0x4028=>Shift(16,true),
+                    0x4009=>Shift(2,false),0x4019=>Shift(8,false),0x4029=>Shift(16,false),
+                    0x4004=>Rot(true,false),0x4005=>Rot(false,false),
+                    0x4024=>Rot(true,true),0x4025=>Rot(false,true),
                     _ => return Err(format!("unsupported SH-4 word {w:04x}")),
                 }
             }
@@ -204,6 +215,65 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
         let x = get(&mut b,p,m);
         let v = match op {
             Fpu(op)=>{fpu::emit(&mut b,p,n,m,op,fault_exit);continue;}
+            SwapB=>{
+                let hi=b.ins().band_imm(x,0xffff0000u32 as i32 as i64);
+                let lo=b.ins().band_imm(x,255);
+                let lo=b.ins().ishl_imm(lo,8);
+                let mid=b.ins().ushr_imm(x,8);
+                let mid=b.ins().band_imm(mid,255);
+                let pair=b.ins().bor(lo,mid);
+                b.ins().bor(hi,pair)
+            }
+            SwapW=>{
+                let lo=b.ins().ishl_imm(x,16);
+                let hi=b.ins().ushr_imm(x,16);
+                b.ins().bor(lo,hi)
+            }
+            Xtrct=>{
+                let hi=b.ins().ishl_imm(x,16);
+                let lo=b.ins().ushr_imm(a,16);
+                b.ins().bor(hi,lo)
+            }
+            Ext(width,signed)=>{
+                let ty=if width==8{types::I8}else{types::I16};
+                let v=b.ins().ireduce(ty,x);
+                if signed{b.ins().sextend(types::I32,v)}else{b.ins().uextend(types::I32,v)}
+            }
+            EqI|Pz|Pl=>{
+                let flag=match op{
+                    EqI=>{let r0=get(&mut b,p,0);b.ins().icmp_imm(IntCC::Equal,r0,imm)}
+                    Pz=>b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual,a,0),
+                    _=>b.ins().icmp_imm(IntCC::SignedGreaterThan,a,0),
+                };
+                let t=b.ins().uextend(types::I32,flag);
+                put(&mut b,p,T,t);continue;
+            }
+            AndI|OrI|XorI|TstI=>{
+                let r0=get(&mut b,p,0);
+                let u=word as u8 as i64;
+                let v=match op{
+                    AndI|TstI=>b.ins().band_imm(r0,u),
+                    OrI=>b.ins().bor_imm(r0,u),
+                    _=>b.ins().bxor_imm(r0,u),
+                };
+                if matches!(op,TstI){
+                    let flag=b.ins().icmp_imm(IntCC::Equal,v,0);
+                    let t=b.ins().uextend(types::I32,flag);
+                    put(&mut b,p,T,t);
+                }else{put(&mut b,p,0,v);}
+                continue;
+            }
+            Shift(bits,left)=>{
+                if left{b.ins().ishl_imm(a,bits as i64)}else{b.ins().ushr_imm(a,bits as i64)}
+            }
+            Rot(left,through_t)=>{
+                let outgoing=if left{b.ins().ushr_imm(a,31)}else{b.ins().band_imm(a,1)};
+                let incoming=if through_t{get(&mut b,p,T)}else{outgoing};
+                let shifted=if left{b.ins().ishl_imm(a,1)}else{b.ins().ushr_imm(a,1)};
+                let insert=if left{incoming}else{b.ins().ishl_imm(incoming,31)};
+                put(&mut b,p,T,outgoing);
+                b.ins().bor(shifted,insert)
+            }
             MovI => b.ins().iconst(types::I32, imm),
             AddI => b.ins().iadd_imm(a,imm),
             Mov => x, Add => b.ins().iadd(a,x), Sub => b.ins().isub(a,x),
@@ -295,7 +365,7 @@ fn parse_ram(s:&str)->Result<Ram,Box<dyn std::error::Error>>{
 }
 fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
     let source=std::fs::read_to_string(path)?;
-    if source.len()>32*1024*1024 { return Err("oracle file too large".into()); }
+    if source.len()>64*1024*1024 { return Err("oracle file too large".into()); }
     let mut cases=Vec::new();
     for line in source.lines() {
         let mut it=line.split_whitespace();
@@ -384,8 +454,45 @@ fn self_test() -> Vec<Case> {
         expected[3]=0xffff_ff7f; expected[PC]=input[PC]+18; expected
     },cycles_in:0xffff_fffc,cycles_out:0x1_0000_0005,ram_in:[0;RAM_SIZE],ram_out:[0;RAM_SIZE]}]
 }
+// Compare the actual Rust decoder against every word from the actual C++ decoder.
+fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
+    let source=std::fs::read_to_string(path)?;
+    if source.len()>2*1024*1024{return Err("coverage input too large".into());}
+    let mut forms:BTreeMap<u32,(usize,usize)>=BTreeMap::new();
+    let mut valid=0usize;let mut accepted=0usize;let mut invalid=0usize;let mut sh4a=0usize;
+    let mut rows=0usize;
+    for (i,line) in source.lines().enumerate(){
+        let mut fields=line.split_whitespace();
+        let w=u16::from_str_radix(fields.next().ok_or("missing coverage word")?,16)?;
+        let op:u32=fields.next().ok_or("missing coverage op")?.parse()?;
+        let only_a:u32=fields.next().ok_or("missing coverage mode")?.parse()?;
+        if i!=w as usize||only_a>1||fields.next().is_some(){return Err("invalid coverage row".into());}
+        let ok=branch(w).is_some()||decode(w).is_ok();
+        if op==0||only_a==1{
+            if only_a==1{sh4a+=1;}
+            if ok{invalid+=1;}
+        }else{
+            valid+=1;
+            let item=forms.entry(op).or_default();item.0+=1;
+            if ok{accepted+=1;item.1+=1;}
+        }
+        rows+=1;
+    }
+    if rows!=65536||invalid!=0{return Err(format!("coverage rejected: rows={rows}, invalid accepted={invalid}").into());}
+    let complete=forms.values().filter(|(total,yes)|total==yes).count();
+    let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
+    println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
+    println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
+    if (complete,partial,accepted,valid,forms.len())!=(94,0,29496,59001,209){
+        return Err("unexpected prototype 10 coverage; review decoder changes".into());
+    }
+    Ok(())
+}
 fn main() -> Result<(),Box<dyn std::error::Error>> {
     let args:Vec<String>=std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("--coverage") && args.len()==3{
+        return coverage(&args[2]);
+    }
     if args.get(1).map(String::as_str)==Some("--aot-validate") && args.len()==4{
         return aot::validate(&args[2],&args[3]);
     }

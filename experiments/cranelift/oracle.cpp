@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Real Dream-Recomp interpreter oracle, only synthetic SH-4 words.
 #include "dream/runtime/devinterp/interpreter.h"
+#include "dream/translator/sh4/decoder.h"
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -9,7 +10,7 @@
 #include <iomanip>
 #include <vector>
 int main(int argc,char** argv) {
-    if(argc!=3) return 2;
+    if(argc!=4) return 2;
     std::ofstream out(argv[1]);
     if(!out) return 2;
     using namespace dream;
@@ -82,7 +83,16 @@ int main(int argc,char** argv) {
     for(uint16_t word:{0xf06d,0xf02d,0xf03d,0xf0ad,0xf0bd})
         for(uint16_t n:{0,6,14})blocks.push_back({uint16_t(word|(n<<8))});
     blocks.push_back({0xf02d,0xf0bd,0xf2ad,0xf024,0xf221,0xf23d});
-    // 235 existing + 34 double-precision blocks, 128 contexts per block.
+    const size_t extra_integer_blocks=blocks.size();
+    for(uint16_t word:{0x6008,0x6009,0x200d,0x600c,0x600d,0x600e,0x600f})
+        for(uint16_t pair:{0x0120,0x0110,0x0f00,0x00f0})blocks.push_back({uint16_t(word|pair)});
+    for(uint16_t word:{0x4011,0x4015})
+        for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    for(uint16_t word:{0x8800,0xc800,0xc900,0xca00,0xcb00})
+        for(uint16_t imm:{0,1,127,128,255})blocks.push_back({uint16_t(word|imm)});
+    for(uint16_t word:{0x4020,0x4008,0x4018,0x4028,0x4009,0x4019,0x4029,0x4004,0x4005,0x4024,0x4025})
+        for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    // 269 existing + 92 integer blocks, 128 contexts per block.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
@@ -118,7 +128,7 @@ int main(int argc,char** argv) {
             c.t=trial&1; c.sr=c.t; c.pc=base; c.next_event=UINT64_MAX;
             c.pr=base+0x80+2*(trial%32);
             c.cycles=(trial&1)?uint64_t(0xffffffff)-trial%4:0;
-            if(block>=fpu_blocks){
+            if(block>=fpu_blocks && block<extra_integer_blocks){
                 const uint16_t first=words[0],kind=first&0xf00f;
                 const unsigned n=(first>>8)&15,m=(first>>4)&15;
                 for(unsigned j=0;j<16;++j)c.fr[j]=finite[(trial+j)%8];
@@ -136,7 +146,7 @@ int main(int argc,char** argv) {
                     }
                 }else{for(unsigned j=0;j<16;++j)c.fr[j]=float(j+1);}
             }
-            if(block>=vector_blocks){
+            if(block>=vector_blocks && block<extra_integer_blocks){
                 constexpr uint32_t int_edges[]={0,1,0xffffffff,0x7fffffffu,0x80000000u,0x01000001u,0xfeffffffu,0x01000003u};
                 constexpr uint32_t trunc_edges[]={0,0x80000000u,0x3fc00000u,0xbfc00000u,0x4effffffu,0x4f000000u,0xcf000000u,0xcf000001u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u,0x3f7fffffu,0xbf7fffffu,0x00000001u,0x80000001u};
                 for(unsigned j=0;j<16;++j){
@@ -149,7 +159,7 @@ int main(int argc,char** argv) {
                     c.fr[n]=trial<64?std::bit_cast<float>(trunc_edges[trial%16]):float(int32_t(random()%1000000)-500000)*0.125f;
                 }
             }
-            if(block>=double_blocks){
+            if(block>=double_blocks && block<extra_integer_blocks){
                 constexpr double normal[]={-128.0,-3.25,-1.0,-0.5,0.5,1.0,3.25,128.0};
                 constexpr uint64_t special64[]={0,0x8000000000000000ull,0x3ff0000000000000ull,0xbff0000000000000ull,0x7ff0000000000000ull,0xfff0000000000000ull,0x7ff8123456789abcull,0xfff8abcdef012345ull};
                 constexpr double trunc64[]={-2147483649.0,-2147483648.0,-2147483647.75,-1.75,0.0,1.75,2147483647.75,2147483648.0};
@@ -207,7 +217,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=269*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=361*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);
@@ -267,5 +277,12 @@ int main(int argc,char** argv) {
         }
     }
     std::cout<<"Generated "<<program_count<<" complete program reference cases\n";
-    return programs&&program_count==512?0:1;
+    if(!programs||program_count!=512)return 1;
+    std::ofstream coverage(argv[3]);
+    if(!coverage)return 2;
+    for(uint32_t w=0;w<65536;++w){
+        const auto ins=sh4::decode(uint16_t(w));
+        coverage<<std::hex<<w<<std::dec<<' '<<unsigned(ins.op)<<' '<<unsigned(ins.sh4a_only)<<'\n';
+    }
+    return coverage?0:1;
 }
