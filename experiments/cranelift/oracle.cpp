@@ -92,13 +92,29 @@ int main(int argc,char** argv) {
         for(uint16_t imm:{0,1,127,128,255})blocks.push_back({uint16_t(word|imm)});
     for(uint16_t word:{0x4020,0x4008,0x4018,0x4028,0x4009,0x4019,0x4029,0x4004,0x4005,0x4024,0x4025})
         for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
-    // 269 existing + 92 integer blocks, 128 contexts per block.
+    const size_t address_blocks=blocks.size();
+    for(uint16_t word:{0x0004,0x0005,0x0006,0x000c,0x000d,0x000e})
+        for(uint16_t pair:{0x0120,0x0110,0x0f00,0x00f0})blocks.push_back({uint16_t(word|pair)});
+    for(uint16_t word:{0x1000,0x5000})
+        for(uint16_t pair:{0x0120,0x0110,0x0f00,0x00f0})
+            for(uint16_t disp:{0,7,15})blocks.push_back({uint16_t(word|pair|disp)});
+    for(uint16_t word:{0x8000,0x8100,0x8400,0x8500})
+        for(uint16_t reg:{0,1,15})
+            for(uint16_t disp:{0,7,15})blocks.push_back({uint16_t(word|(reg<<4)|disp)});
+    for(uint16_t word:{0xc000,0xc100,0xc200,0xc400,0xc500,0xc600})
+        for(uint16_t disp:{0,1,127,255})blocks.push_back({uint16_t(word|disp)});
+    for(uint16_t word:{0x0012,0x401e})
+        for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    blocks.push_back({0x411e,0xc202,0xc602,0x0312});
+    blocks.push_back({0x1121,0x5311});
+    // 361 existing + 116 addressing blocks, 128 contexts per block.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
         for(float v:c.fr)dst<<' '<<std::bit_cast<uint32_t>(v);
         dst<<' '<<c.fpul<<' '<<c.fpscr;
         for(float v:c.xf)dst<<' '<<std::bit_cast<uint32_t>(v);
+        dst<<' '<<c.gbr;
     };
     size_t count=0;
     for(size_t block=0;block<blocks.size();++block) {
@@ -190,6 +206,33 @@ int main(int argc,char** argv) {
                     }
                 }
             }
+            if(block>=address_blocks){
+                const uint16_t w=words[0],top=w&0xf000,high=w&0xff00,low=w&0xf00f;
+                const unsigned n=(w>>8)&15,m=(w>>4)&15;
+                // Vary the accessed address, including the last aligned word.
+                const uint32_t target=data_base+4*(trial%16);
+                c.gbr=random();
+                if(words.size()>1){
+                    c.r[1]=data_base+4*(trial%14);
+                }else if(top==0&&((low>=0x0004&&low<=0x0006)||(low>=0x000c&&low<=0x000e))){
+                    const bool load=low>=0x000c;
+                    const unsigned reg=load?m:n;
+                    if(reg==0)c.r[0]=target/2;
+                    else{
+                        c.r[0]=trial&1?uint32_t(-32):uint32_t(28);
+                        c.r[reg]=target-c.r[0];
+                    }
+                }else if(top==0x1000||top==0x5000){
+                    c.r[top==0x5000?m:n]=target-4*(w&15);
+                }else if(high==0x8000||high==0x8100||high==0x8400||high==0x8500){
+                    const unsigned width=(high==0x8100||high==0x8500)?2:1;
+                    c.r[m]=target-width*(w&15);
+                }else if(high==0xc000||high==0xc100||high==0xc200||
+                         high==0xc400||high==0xc500||high==0xc600){
+                    const unsigned width=1u<<((w>>8)&3);
+                    c.gbr=target-width*(w&255);
+                }
+            }
             auto before=c;
             devinterp::Options opts;
             opts.call_translated=false;
@@ -217,7 +260,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=361*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=477*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

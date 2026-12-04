@@ -7,11 +7,12 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const STATE_WORDS:usize=53;
-type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15.
+const STATE_WORDS:usize=54;
+type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR.
 const T:usize=16;
 const PC:usize=17;
 const PR:usize=18;
+const GBR:usize=53;
 const RAM_BASE:u32=0x8c020000;
 const RAM_SIZE:usize=64;
 type Ram=[u8;RAM_SIZE];
@@ -49,11 +50,23 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool) }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr }
+#[derive(Clone,Copy,Debug)]
+enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
     use Op::*;
     if w&0xf000==0xf000{return fpu::decode(w).map(Fpu);}
     match w&0xff00 {
+        0x8000=>return Ok(AddrMem(1,false,AddressMode::Disp4R0)),
+        0x8100=>return Ok(AddrMem(2,false,AddressMode::Disp4R0)),
+        0x8400=>return Ok(AddrMem(1,true,AddressMode::Disp4R0)),
+        0x8500=>return Ok(AddrMem(2,true,AddressMode::Disp4R0)),
+        0xc000=>return Ok(AddrMem(1,false,AddressMode::Gbr)),
+        0xc100=>return Ok(AddrMem(2,false,AddressMode::Gbr)),
+        0xc200=>return Ok(AddrMem(4,false,AddressMode::Gbr)),
+        0xc400=>return Ok(AddrMem(1,true,AddressMode::Gbr)),
+        0xc500=>return Ok(AddrMem(2,true,AddressMode::Gbr)),
+        0xc600=>return Ok(AddrMem(4,true,AddressMode::Gbr)),
         0x8800=>return Ok(EqI),0xc800=>return Ok(TstI),0xc900=>return Ok(AndI),
         0xca00=>return Ok(XorI),0xcb00=>return Ok(OrI),_=>{}
     }
@@ -61,7 +74,15 @@ fn decode(w: u16) -> Result<Op,String> {
         0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT,
         _ => match w & 0xf000 {
             0xe000 => MovI, 0x7000 => AddI,
+            0x1000=>AddrMem(4,false,AddressMode::Disp4Long),
+            0x5000=>AddrMem(4,true,AddressMode::Disp4Long),
             _ => match w & 0xf00f {
+                0x0004=>AddrMem(1,false,AddressMode::IndexedR0),
+                0x0005=>AddrMem(2,false,AddressMode::IndexedR0),
+                0x0006=>AddrMem(4,false,AddressMode::IndexedR0),
+                0x000c=>AddrMem(1,true,AddressMode::IndexedR0),
+                0x000d=>AddrMem(2,true,AddressMode::IndexedR0),
+                0x000e=>AddrMem(4,true,AddressMode::IndexedR0),
                 0x6003 => Mov, 0x300c => Add, 0x3008 => Sub,
                 0x2009 => And, 0x200b => Or, 0x200a => Xor,
                 0x6007 => Not, 0x600b => Neg, 0x3000 => Eq,
@@ -74,6 +95,7 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2000 => Store(1,false), 0x2001 => Store(2,false), 0x2002 => Store(4,false),
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
+                    0x0012=>StcGbr,0x401e=>LdcGbr,
                     0x4010 => Dt, 0x0029 => MovT, 0x002a => StsPr, 0x402a => LdsPr,
                     0x4000|0x4020 => Shll, 0x4001 => Shlr, 0x4021 => Shar,
                     0x4011=>Pz,0x4015=>Pl,
@@ -273,6 +295,45 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
                 let insert=if left{incoming}else{b.ins().ishl_imm(incoming,31)};
                 put(&mut b,p,T,outgoing);
                 b.ins().bor(shifted,insert)
+            }
+            StcGbr=>get(&mut b,p,GBR),
+            LdcGbr=>{put(&mut b,p,GBR,a);continue;}
+            AddrMem(width,load,mode)=>{
+                let (addr,reg)=match mode{
+                    AddressMode::IndexedR0=>{
+                        let r0=get(&mut b,p,0);
+                        (b.ins().iadd(if load{x}else{a},r0),if load{n}else{m})
+                    }
+                    AddressMode::Disp4Long=>{
+                        let d=(word&15)as i64*width as i64;
+                        (b.ins().iadd_imm(if load{x}else{a},d),if load{n}else{m})
+                    }
+                    AddressMode::Disp4R0=>{
+                        let d=(word&15)as i64*width as i64;
+                        (b.ins().iadd_imm(x,d),0)
+                    }
+                    AddressMode::Gbr=>{
+                        let gbr=get(&mut b,p,GBR);
+                        (b.ins().iadd_imm(gbr,word as u8 as i64*width as i64),0)
+                    }
+                };
+                let w=b.ins().iconst(types::I32,width as i64);
+                if load{
+                    let call=b.ins().call_indirect(rd,read_ptr,&[p,addr,w]);
+                    let raw=b.inst_results(call)[0];
+                    check_fault(&mut b,p,fault_exit);
+                    let val=match width{
+                        1=>{let v=b.ins().ireduce(types::I8,raw);b.ins().sextend(types::I32,v)}
+                        2=>{let v=b.ins().ireduce(types::I16,raw);b.ins().sextend(types::I32,v)}
+                        _=>raw
+                    };
+                    put(&mut b,p,reg,val);
+                }else{
+                    let val=get(&mut b,p,reg);
+                    b.ins().call_indirect(wr,write_ptr,&[p,addr,w,val]);
+                    check_fault(&mut b,p,fault_exit);
+                }
+                continue;
             }
             MovI => b.ins().iconst(types::I32, imm),
             AddI => b.ins().iadd_imm(a,imm),
@@ -483,8 +544,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(94,0,29496,59001,209){
-        return Err("unexpected prototype 10 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(114,0,41816,59001,209){
+        return Err("unexpected prototype 11 coverage; review decoder changes".into());
     }
     Ok(())
 }

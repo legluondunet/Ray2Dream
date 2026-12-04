@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 10
+# SH-4 / Cranelift feasibility experiment 11
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -37,3 +37,7 @@ Prototype 08 passed 30,592 AOT comparisons per OS. Prototype 09 adds 34 test blo
 ## Prototype 10: integer instruction coverage
 
 Prototype 09 passed 34,944 AOT comparisons per OS. Prototype 10 adds 25 integer instruction forms: SWAP.B/W, XTRCT, four signed/unsigned extensions, CMP/EQ immediate, CMP/PZ and CMP/PL, four immediate logical operations, six fixed shifts, SHAL and four rotates. 92 new blocks give 11,776 differential cases, for 46,208 individual blocks plus 512 full-program comparisons per OS. CI additionally compares the actual Rust decoder against the actual C++ decoder on all 65,536 possible words; expected results are 94/209 fully recognized SH-4 forms, 29,496/59,001 valid encodings, zero invalid or SH-4A-only encodings accepted. Decoder coverage is not execution coverage, does not account for unsupported CPU/FPU modes and is not a game-playability percentage. No change to the state layout or game engine.
+
+## Prototype 11: integer memory addressing
+
+Prototype 10 passed 46,720 AOT comparisons per OS and the exhaustive decoder audit (94/209 forms). Prototype 11 adds 20 forms: byte/word/long R0-indexed moves, long displacement moves, byte/word R0 displacement moves, six GBR-relative moves, STC GBR and LDC GBR. 116 new test blocks add 14,848 differential cases; all state comparisons now include GBR. Tests include register aliases, negative wrapping indexes, displacement boundaries, and combined store/load sequences. All guest data accesses still use the same checked synthetic RAM callbacks. PC-relative constant loads, real memory bus, alignment exceptions and MMIO remain outside this prototype. Expected coverage is 114/209 forms, 41,816/59,001 valid encodings, zero invalid accepted. The cache ABI changes because of the GBR field. No game code or production runtime changes.
