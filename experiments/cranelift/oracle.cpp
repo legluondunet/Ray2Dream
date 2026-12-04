@@ -151,7 +151,17 @@ int main(int argc,char** argv) {
             blocks.push_back({uint16_t(word|pair)});
     blocks.push_back({0xf3fd,0xf129,0xf21b,0xf3fd});
     blocks.push_back({0xf12a,0xf318,0xfbfd,0xf318});
-    // 678 existing + 44 floating-memory blocks, 128 contexts per block.
+    const size_t system_blocks=blocks.size();
+    for(uint16_t word:{0x0022,0x402e,0x4023,0x4027,0x0032,0x403e,0x4033,0x4037,
+                       0x0042,0x404e,0x4043,0x4047,0x00fa,0x40fa,0x40f2,0x40f6,0x003a,0x4032})
+        for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    for(uint16_t word:{0x0082,0x408e,0x4083,0x4087})
+        for(uint16_t fields:{0x0000,0x0770,0x0f30,0x0120})blocks.push_back({uint16_t(word|fields)});
+    blocks.push_back({0x4f23,0x4f37,0x0332});
+    blocks.push_back({0x41ae,0x02a2,0x4fa3,0x4fb7,0x03b2});
+    const size_t rsqrt_blocks=blocks.size();
+    for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(0xf07d|(n<<8))});
+    // 722 existing + 75 system/reciprocal square-root blocks.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
@@ -159,6 +169,8 @@ int main(int argc,char** argv) {
         dst<<' '<<c.fpul<<' '<<c.fpscr;
         for(float v:c.xf)dst<<' '<<std::bit_cast<uint32_t>(v);
         dst<<' '<<c.gbr<<' '<<c.mach<<' '<<c.macl<<' '<<(c.sr&~sh4::SR_T);
+        dst<<' '<<c.vbr<<' '<<c.ssr<<' '<<c.spc<<' '<<c.dbr<<' '<<c.sgr;
+        for(auto v:c.r_bank)dst<<' '<<v;
     };
     size_t count=0;
     for(size_t block=0;block<blocks.size();++block) {
@@ -371,7 +383,7 @@ int main(int argc,char** argv) {
                     for(unsigned k=0;k<ram.size();++k)ram[k]=mem.read8(data_base+k);
                 }
             }
-            if(block>=fp_memory_blocks){
+            if(block>=fp_memory_blocks && block<system_blocks){
                 constexpr uint32_t modes[]={0,sh4::FPSCR_PR,sh4::FPSCR_SZ,sh4::FPSCR_FR,
                     sh4::FPSCR_PR|sh4::FPSCR_SZ,sh4::FPSCR_PR|sh4::FPSCR_FR,
                     sh4::FPSCR_SZ|sh4::FPSCR_FR,sh4::FPSCR_PR|sh4::FPSCR_SZ|sh4::FPSCR_FR};
@@ -398,6 +410,25 @@ int main(int argc,char** argv) {
                         }
                     }else c.r[gpr]=target+(kind==11?width:0);
                 }
+            }
+            if(block>=system_blocks && block<rsqrt_blocks){
+                c.sr=0x40000000u|(trial&1);
+                c.vbr=random();c.ssr=random();c.spc=random();c.dbr=random();c.sgr=random();
+                for(auto& v:c.r_bank)v=random();
+                const uint16_t w=words[0],kind=w&0xf0ff,bank=w&0xf08f;
+                const unsigned n=(w>>8)&15;
+                if(words.size()>1)c.r[15]=data_base+4+4*(trial%16);
+                else if(kind==0x4023||kind==0x4033||kind==0x4043||kind==0x40f2||kind==0x4032||bank==0x4083)
+                    c.r[n]=data_base+4+4*(trial%16);
+                else if(kind==0x4027||kind==0x4037||kind==0x4047||kind==0x40f6||bank==0x4087)
+                    c.r[n]=data_base+4*(trial%16);
+            }else if(block>=rsqrt_blocks){
+                // FSRRA is defined here against the reference's float sqrt and reciprocal.
+                c.fpscr=(trial&1?sh4::FPSCR_SZ:0)|(trial&2?sh4::FPSCR_FR:0);
+                const unsigned n=(words[0]>>8)&15;
+                constexpr uint32_t values[]={0,0x80000000u,0x3f800000u,0x40000000u,
+                    0x40800000u,0x7f800000u,0x00800000u,0x7f7fffffu};
+                c.fr[n]=trial<64?std::bit_cast<float>(values[trial%8]):float(1+random()%1000000)*0.125f;
             }
             auto before=c;
             devinterp::Options opts;
@@ -426,7 +457,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=722*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=797*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

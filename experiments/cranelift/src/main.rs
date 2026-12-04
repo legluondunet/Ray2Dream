@@ -7,8 +7,8 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const STATE_WORDS:usize=57;
-type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR, MACH, MACL, SR (without cached T).
+const STATE_WORDS:usize=70;
+type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR, MACH, MACL, SR (without cached T), VBR, SSR, SPC, DBR, SGR, R_BANK0..7.
 const T:usize=16;
 const PC:usize=17;
 const PR:usize=18;
@@ -16,6 +16,12 @@ const GBR:usize=53;
 const MACH:usize=54;
 const MACL:usize=55;
 const SR:usize=56;
+const VBR:usize=57;
+const SSR:usize=58;
+const SPC:usize=59;
+const DBR:usize=60;
+const SGR:usize=61;
+const BANK:usize=62;
 const RAM_BASE:u32=0x8c020000;
 const RAM_SIZE:usize=64;
 type Ram=[u8;RAM_SIZE];
@@ -83,6 +89,14 @@ fn decode(w: u16) -> Result<Op,String> {
         0x8800=>return Ok(EqI),0xc800=>return Ok(TstI),0xc900=>return Ok(AndI),
         0xca00=>return Ok(XorI),0xcb00=>return Ok(OrI),_=>{}
     }
+    let bank=BANK+((w>>4)&7)as usize;
+    match w&0xf08f{
+        0x0082=>return Ok(Special(bank,false,false)),
+        0x408e=>return Ok(Special(bank,true,false)),
+        0x4083=>return Ok(Special(bank,false,true)),
+        0x4087=>return Ok(Special(bank,true,true)),
+        _=>{}
+    }
     let op = match w {
         0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT, 0x0028=>ClrMac,0x0019=>DivInit(false),0x0048=>SetS(false),0x0058=>SetS(true),
         _ => match w & 0xf000 {
@@ -118,6 +132,15 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
                     0x0002=>StcSr,0x0012=>StcGbr,0x401e=>LdcGbr,
+                    0x0022=>Special(VBR,false,false),0x402e=>Special(VBR,true,false),
+                    0x4023=>Special(VBR,false,true),0x4027=>Special(VBR,true,true),
+                    0x0032=>Special(SSR,false,false),0x403e=>Special(SSR,true,false),
+                    0x4033=>Special(SSR,false,true),0x4037=>Special(SSR,true,true),
+                    0x0042=>Special(SPC,false,false),0x404e=>Special(SPC,true,false),
+                    0x4043=>Special(SPC,false,true),0x4047=>Special(SPC,true,true),
+                    0x00fa=>Special(DBR,false,false),0x40fa=>Special(DBR,true,false),
+                    0x40f2=>Special(DBR,false,true),0x40f6=>Special(DBR,true,true),
+                    0x003a=>Special(SGR,false,false),0x4032=>Special(SGR,false,true),
                     0x000a=>Special(MACH,false,false),0x400a=>Special(MACH,true,false),
                     0x001a=>Special(MACL,false,false),0x401a=>Special(MACL,true,false),
                     0x4002=>Special(MACH,false,true),0x4006=>Special(MACH,true,true),
@@ -901,8 +924,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(171,0,57518,59001,209){
-        return Err("unexpected prototype 16 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(194,0,58334,59001,209){
+        return Err("unexpected prototype 17 coverage; review decoder changes".into());
     }
     Ok(())
 }

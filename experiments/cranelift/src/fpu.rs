@@ -13,7 +13,7 @@ pub(super) const SZ_MODE:i64=1<<20;
 pub(super) const FR_MODE:i64=1<<21;
 const MODE_MASK:i64=PR_MODE|SZ_MODE|FR_MODE;
 #[derive(Clone,Copy,Debug)]
-pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds,Float,Trc,Ipr,Trv,CnvSd,CnvDs}
+pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds,Float,Trc,Ipr,Trv,CnvSd,CnvDs,Rsqrt}
 pub(super) fn decode(w:u16)->Result<Op,String>{
     use self::Op::*;
     if w&0xf3ff==0xf1fd{return Ok(Trv);}
@@ -23,7 +23,7 @@ pub(super) fn decode(w:u16)->Result<Op,String>{
         0xf000=>Add,0xf001=>Sub,0xf002=>Mul,0xf003=>Div,
         0xf004=>Eq,0xf005=>Gt,0xf00c=>Mov,
         _=>match w&0xf0ff{
-            0xf04d=>Neg,0xf05d=>Abs,0xf06d=>Sqrt,
+            0xf04d=>Neg,0xf05d=>Abs,0xf06d=>Sqrt,0xf07d=>Rsqrt,
             0xf08d=>Zero,0xf09d=>One,0xf00d=>Sts,0xf01d=>Lds,
             0xf02d=>Float,0xf03d=>Trc,0xf0ed=>Ipr,
             _=>return Err(format!("unsupported FPU word {w:04x}")),
@@ -237,6 +237,11 @@ fn emit_single(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op){
                 Add=>b.ins().fadd(af,xf),Sub=>b.ins().fsub(af,xf),
                 Mul=>b.ins().fmul(af,xf),Div=>b.ins().fdiv(af,xf),
                 Sqrt=>b.ins().sqrt(af),
+                Rsqrt=>{
+                    let root=b.ins().sqrt(af);
+                    let one=b.ins().f32const(1.0);
+                    b.ins().fdiv(one,root)
+                }
                 Eq|Gt=>{
                     let cmp=b.ins().fcmp(if matches!(op,Eq){FloatCC::Equal}else{FloatCC::GreaterThan},af,xf);
                     let t=b.ins().uextend(types::I32,cmp);
