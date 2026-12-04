@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// First FPU subset: FPSCR=0, IEEE binary32 on a host using default FP environment.
+// FPU subset: FPSCR=0 or PR-only, default host FP environment.
 // Not a complete SH-4 exception/rounding/bank implementation.
 use super::{get,put,Machine,T};
 use cranelift_frontend::FunctionBuilder;
@@ -8,11 +8,14 @@ pub(super) const FR:usize=19;
 const FPUL:usize=35;
 pub(super) const FPSCR:usize=36;
 const XF:usize=37;
+const PR_MODE:i64=1<<19;
 #[derive(Clone,Copy,Debug)]
-pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds,Float,Trc,Ipr,Trv}
+pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds,Float,Trc,Ipr,Trv,CnvSd,CnvDs}
 pub(super) fn decode(w:u16)->Result<Op,String>{
     use self::Op::*;
     if w&0xf3ff==0xf1fd{return Ok(Trv);}
+    if w&0xf1ff==0xf0ad{return Ok(CnvSd);}
+    if w&0xf1ff==0xf0bd{return Ok(CnvDs);}
     Ok(match w&0xf00f{
         0xf000=>Add,0xf001=>Sub,0xf002=>Mul,0xf003=>Div,
         0xf004=>Eq,0xf005=>Gt,0xf00c=>Mov,
@@ -42,18 +45,99 @@ fn dot4(b:&mut FunctionBuilder,a:[Value;4],x:[Value;4])->Value{
     }
     acc
 }
+// SH-4 doubles use the even FR as the high 32-bit word.
+fn get_dr(b:&mut FunctionBuilder,p:Value,n:usize)->Value{
+    let hi=get(b,p,FR+n);
+    let lo=get(b,p,FR+n+1);
+    let hi=b.ins().uextend(types::I64,hi);
+    let hi=b.ins().ishl_imm(hi,32);
+    let lo=b.ins().uextend(types::I64,lo);
+    let bits=b.ins().bor(hi,lo);
+    b.ins().bitcast(types::F64,MemFlags::new(),bits)
+}
+fn set_dr(b:&mut FunctionBuilder,p:Value,n:usize,v:Value){
+    let bits=b.ins().bitcast(types::I64,MemFlags::new(),v);
+    let hi=b.ins().ushr_imm(bits,32);
+    let hi=b.ins().ireduce(types::I32,hi);
+    let lo=b.ins().ireduce(types::I32,bits);
+    put(b,p,FR+n,hi);put(b,p,FR+n+1,lo);
+}
+fn truncate(b:&mut FunctionBuilder,p:Value,v:Value){
+    let converted=b.ins().fcvt_to_sint_sat(types::I32,v);
+    let nan=b.ins().fcmp(FloatCC::Unordered,v,v);
+    let min=b.ins().iconst(types::I32,i32::MIN as i64);
+    let result=b.ins().select(nan,min,converted);
+    put(b,p,FPUL,result);
+}
+fn emit_double(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op){
+    use self::Op::*;
+    let a=get_dr(b,p,n);
+    let result=match op{
+        CnvSd=>{
+            let src=get(b,p,FPUL);
+            let f=b.ins().bitcast(types::F32,MemFlags::new(),src);
+            b.ins().fpromote(types::F64,f)
+        }
+        CnvDs=>{
+            let f=b.ins().fdemote(types::F32,a);
+            let bits=b.ins().bitcast(types::I32,MemFlags::new(),f);
+            put(b,p,FPUL,bits);return;
+        }
+        Float=>{
+            let src=get(b,p,FPUL);
+            b.ins().fcvt_from_sint(types::F64,src)
+        }
+        Trc=>{truncate(b,p,a);return;}
+        Sqrt=>b.ins().sqrt(a),
+        Add|Sub|Mul|Div|Eq|Gt=>{
+            let x=get_dr(b,p,m);
+            match op{
+                Add=>b.ins().fadd(a,x),
+                Sub=>b.ins().fsub(a,x),
+                Mul=>b.ins().fmul(a,x),
+                Div=>b.ins().fdiv(a,x),
+                _=>{
+                    let cmp=b.ins().fcmp(if matches!(op,Eq){FloatCC::Equal}else{FloatCC::GreaterThan},a,x);
+                    let t=b.ins().uextend(types::I32,cmp);
+                    put(b,p,T,t);return;
+                }
+            }
+        }
+        _=>unreachable!(),
+    };
+    set_dr(b,p,n,result);
+}
 pub(super) fn emit(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op,exit:Block){
     use self::Op::*;
-    // Until FPSCR/banked-register support is implemented, reject all other modes.
     let fpscr=get(b,p,FPSCR);
-    let ok=b.ins().icmp_imm(IntCC::Equal,fpscr,0);
-    let valid=b.create_block();let invalid=b.create_block();
-    b.ins().brif(ok,valid,&[],invalid,&[]);
+    let binary=matches!(op,Add|Sub|Mul|Div|Eq|Gt);
+    let double_only=matches!(op,CnvSd|CnvDs);
+    let double_ok=n%2==0&&(!binary||m%2==0)&&(binary||matches!(op,Sqrt|Float|Trc|CnvSd|CnvDs));
+    let single_ok=!double_only;
+    let single=b.create_block();
+    let double=b.create_block();
+    let invalid=b.create_block();
+    let done=b.create_block();
+    let is_single=b.ins().icmp_imm(IntCC::Equal,fpscr,0);
+    let other=b.create_block();
+    b.ins().brif(is_single,if single_ok{single}else{invalid},&[],other,&[]);
+    b.switch_to_block(other);b.seal_block(other);
+    let is_double=b.ins().icmp_imm(IntCC::Equal,fpscr,PR_MODE);
+    b.ins().brif(is_double,if double_ok{double}else{invalid},&[],invalid,&[]);
     b.switch_to_block(invalid);b.seal_block(invalid);
     let fault=b.ins().iconst(types::I32,2);
     b.ins().store(MemFlags::new(),fault,p,std::mem::offset_of!(Machine,fault) as i32);
     b.ins().jump(exit,&[]);
-    b.switch_to_block(valid);b.seal_block(valid);
+    b.switch_to_block(single);b.seal_block(single);
+    if single_ok{emit_single(b,p,n,m,op);}
+    b.ins().jump(done,&[]);
+    b.switch_to_block(double);b.seal_block(double);
+    if double_ok{emit_double(b,p,n,m,op);}
+    b.ins().jump(done,&[]);
+    b.switch_to_block(done);b.seal_block(done);
+}
+fn emit_single(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op){
+    use self::Op::*;
     let a=get(b,p,FR+n);let x=get(b,p,FR+m);
     let v=match op{
         Mov=>x,
@@ -70,13 +154,7 @@ pub(super) fn emit(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op,exit:Blo
         }
         Trc=>{
             let af=b.ins().bitcast(types::F32,MemFlags::new(),a);
-            // Cranelift saturates signed conversions; override NaN (normally zero)
-            // to match the Dream-Recomp negative-overflow pattern.
-            let converted=b.ins().fcvt_to_sint_sat(types::I32,af);
-            let nan=b.ins().fcmp(FloatCC::Unordered,af,af);
-            let min=b.ins().iconst(types::I32,i32::MIN as i64);
-            let result=b.ins().select(nan,min,converted);
-            put(b,p,FPUL,result);return;
+            truncate(b,p,af);return;
         }
         Ipr=>{
             // FIPR packs both vector indices into the raw n nibble.

@@ -76,7 +76,13 @@ int main(int argc,char** argv) {
     for(uint16_t n:{0,4,8,12})blocks.push_back({uint16_t(0xf1fd|(n<<8))});
     blocks.push_back({0xf02d,0xf03d,0xf10d,0xf11d});
     blocks.push_back({0xf1fd,0xf1ed,0xf32c,0xf33d});
-    // 207 existing + 28 conversion/vector blocks, 128 contexts per block.
+    const size_t double_blocks=blocks.size();
+    for(uint16_t word:{0xf000,0xf001,0xf002,0xf003,0xf004,0xf005})
+        for(uint16_t pair:{0x0240,0x0220,0x0e00})blocks.push_back({uint16_t(word|pair)});
+    for(uint16_t word:{0xf06d,0xf02d,0xf03d,0xf0ad,0xf0bd})
+        for(uint16_t n:{0,6,14})blocks.push_back({uint16_t(word|(n<<8))});
+    blocks.push_back({0xf02d,0xf0bd,0xf2ad,0xf024,0xf221,0xf23d});
+    // 235 existing + 34 double-precision blocks, 128 contexts per block.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
@@ -143,6 +149,37 @@ int main(int argc,char** argv) {
                     c.fr[n]=trial<64?std::bit_cast<float>(trunc_edges[trial%16]):float(int32_t(random()%1000000)-500000)*0.125f;
                 }
             }
+            if(block>=double_blocks){
+                constexpr double normal[]={-128.0,-3.25,-1.0,-0.5,0.5,1.0,3.25,128.0};
+                constexpr uint64_t special64[]={0,0x8000000000000000ull,0x3ff0000000000000ull,0xbff0000000000000ull,0x7ff0000000000000ull,0xfff0000000000000ull,0x7ff8123456789abcull,0xfff8abcdef012345ull};
+                constexpr double trunc64[]={-2147483649.0,-2147483648.0,-2147483647.75,-1.75,0.0,1.75,2147483647.75,2147483648.0};
+                auto set_bits=[&](unsigned n,uint64_t bits){
+                    c.fr[n]=std::bit_cast<float>(uint32_t(bits>>32));
+                    c.fr[n+1]=std::bit_cast<float>(uint32_t(bits));
+                };
+                auto set=[&](unsigned n,double v){set_bits(n,std::bit_cast<uint64_t>(v));};
+                c.fpscr=sh4::FPSCR_PR;
+                for(unsigned n=0;n<16;n+=2)set(n,normal[(trial+n/2)%8]);
+                const uint16_t w=words[0],kind=w&0xf00f;
+                const unsigned n=(w>>8)&15,m=(w>>4)&15;
+                if(words.size()==1){
+                    if(kind>=0xf000&&kind<=0xf003){
+                        set(n,normal[trial%8]);if(n!=m)set(m,normal[(trial/8)%8]);
+                    }else if(kind==0xf004||kind==0xf005){
+                        set_bits(n,special64[trial%8]);if(n!=m)set_bits(m,special64[(trial/8)%8]);
+                    }else if((w&0xf0ff)==0xf06d){
+                        set(n,trial%8==0?0.0:double(1+trial%127));
+                    }else if((w&0xf0ff)==0xf03d){
+                        if(trial<64)set(n,trunc64[trial%8]);else set_bits(n,special64[trial%8]);
+                    }else if((w&0xf0ff)==0xf0ad){
+                        constexpr uint32_t single[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x3f800001u,0x00800000u};
+                        c.fpul=single[trial%8];
+                    }else if((w&0xf0ff)==0xf0bd){
+                        constexpr double to_single[]={0.0,-0.0,1.0,-1.0,1.000000059604644775390625,1.000000178813934326171875,1e40,-1e40};
+                        set(n,to_single[trial%8]);
+                    }
+                }
+            }
             auto before=c;
             devinterp::Options opts;
             opts.call_translated=false;
@@ -170,7 +207,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=235*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=269*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

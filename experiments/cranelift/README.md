@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 08
+# SH-4 / Cranelift feasibility experiment 09
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -29,3 +29,7 @@ Prototype 06 passed 20,480 AOT comparisons per OS, including 512 complete progra
 ## Prototype 08: conversions and vector math
 
 Prototype 07b passed 27,008 AOT comparisons per OS. This adds 28 blocks (3,584 cases) for FLOAT, FTRC, FIPR and FTRV, including all 16 vector-index combinations for FIPR and all four FTRV destinations. The synthetic state adds the 16 XF registers and compares them bitwise. FTRC saturates signed conversion and explicitly handles NaN. Vector calculations use double products and left-to-right accumulation, then round to binary32 once, matching the existing interpreter helpers. Matrix inputs are column-major and snapshotted before any writes. Test vectors include signed integers around conversion limits, signed zero, infinity, NaN and deterministic finite vectors. FPSCR=0 remains mandatory; this does not implement full double precision SH-4, FMA, FSCA, FPSCR bank switching or exception semantics. Cache version bumped for the new ABI. Previous test programs remain enabled; no game code involved.
+
+## Prototype 09: double precision
+
+Prototype 08 passed 30,592 AOT comparisons per OS. Prototype 09 adds 34 test blocks (4,352 cases) with FPSCR.PR as the only enabled mode bit. The same lowered blocks choose single or double precision at runtime for supported instructions: FADD, FSUB, FMUL, FDIV, FCMP/EQ, FCMP/GT, FSQRT, FLOAT, FTRC. FCNVSD/FCNVDS require PR-only mode and even register numbers. Double register pairs use the high word first, as in Dream-Recomp. Tests cover register aliasing, signed zero, NaN comparison and conversion saturation, exact rounding boundaries, infinity and mixed sequences. Unsupported modes and odd-register double operations exit with a fault; eight negative guard cases are exercised. This is not full FPSCR support; mode switching, SZ pair moves, RM/DN and exception flags remain unimplemented. No change to the synthetic state layout or game engine.

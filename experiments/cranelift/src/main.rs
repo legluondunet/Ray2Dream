@@ -357,14 +357,14 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     }
     println!("PASS: 10 out-of-range RAM accesses stopped without writeback or subsequent instruction");
     let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(fp_guard))};
-    for mode in [1,2,3,1<<18,1<<19,1<<20,1<<21]{
+    for mode in [1,2,3,1<<18,1<<19,1<<20,1<<21,(1<<19)|(1<<18)]{
         let mut s=Machine{regs:[0;STATE_WORDS],ram:[0;RAM_SIZE],fault:0,cycles:0};
         s.regs[fpu::FPSCR]=mode;s.regs[fpu::FR+1]=1.0f32.to_bits();s.regs[fpu::FR+2]=2.0f32.to_bits();
         let before=s.regs;
         unsafe{f(&mut s,ram_read,ram_write);}
         if s.fault!=2||s.regs!=before||s.cycles!=1{return Err("unsupported FPU mode did not stop safely".into());}
     }
-    println!("PASS: 7 unsupported FPSCR modes stopped safely");
+    println!("PASS: 8 unsupported FPSCR modes or odd-register double operations stopped safely");
     if compile(&mut module,&[0xffff],ids.len()+3).is_ok() { return Err("unsupported opcode accepted".into()); }
     println!("PASS: unsupported opcode rejected");
     for words in [&[0xa000][..],&[0xa000,0x8900][..],&[0x8900,0x0009][..],&[0xa000,0x0009,0x0009][..]]{
