@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 11
+# SH-4 / Cranelift feasibility experiment 12
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -41,3 +41,7 @@ Prototype 09 passed 34,944 AOT comparisons per OS. Prototype 10 adds 25 integer 
 ## Prototype 11: integer memory addressing
 
 Prototype 10 passed 46,720 AOT comparisons per OS and the exhaustive decoder audit (94/209 forms). Prototype 11 adds 20 forms: byte/word/long R0-indexed moves, long displacement moves, byte/word R0 displacement moves, six GBR-relative moves, STC GBR and LDC GBR. 116 new test blocks add 14,848 differential cases; all state comparisons now include GBR. Tests include register aliases, negative wrapping indexes, displacement boundaries, and combined store/load sequences. All guest data accesses still use the same checked synthetic RAM callbacks. PC-relative constant loads, real memory bus, alignment exceptions and MMIO remain outside this prototype. Expected coverage is 114/209 forms, 41,816/59,001 valid encodings, zero invalid accepted. The cache ABI changes because of the GBR field. No game code or production runtime changes.
+
+## Prototype 12: literal loads, byte logic and stack transfers
+
+Prototype 11 passed 61,568 AOT comparisons per OS, including 114/209 recognized forms. Prototype 12 adds 15 forms: MOV.W/MOV.L PC-relative, MOVA, four GBR-relative byte logical operations, general-register FPUL transfers, and six stack transfers for PR/GBR/FPUL. The 73 new blocks add 9,344 differential cases; total 70,400 block cases plus 512 full-program cases per OS. Literal load tests place synthetic code before test RAM and exercise the long-word PC alignment rule; PC-relative operations in delay slots are explicitly rejected until separately validated. Stack tests cover first/last word, R0/R7/R15, and combined push/pop. The synthetic memory callbacks remain bounded; real bus behavior, exceptions and TAS atomicity are not implemented. Expected decoder coverage: 129/209 forms, 51,416/59,001 valid encodings. No change to production runtime or state ABI.

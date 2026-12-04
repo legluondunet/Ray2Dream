@@ -107,7 +107,19 @@ int main(int argc,char** argv) {
         for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
     blocks.push_back({0x411e,0xc202,0xc602,0x0312});
     blocks.push_back({0x1121,0x5311});
-    // 361 existing + 116 addressing blocks, 128 contexts per block.
+    const size_t pcrel_blocks=blocks.size();
+    for(uint16_t word:{0x9000,0xd000})
+        for(uint16_t n:{0,7,15})
+            for(uint16_t disp:{0,1,127,255})blocks.push_back({uint16_t(word|(n<<8)|disp)});
+    for(uint16_t disp:{0,1,127,255})blocks.push_back({uint16_t(0xc700|disp)});
+    const size_t byte_blocks=blocks.size();
+    for(uint16_t word:{0xcc00,0xcd00,0xce00,0xcf00})
+        for(uint16_t imm:{0,1,127,128,255})blocks.push_back({uint16_t(word|imm)});
+    const size_t special_blocks=blocks.size();
+    for(uint16_t word:{0x005a,0x405a,0x4022,0x4026,0x4013,0x4017,0x4052,0x4056})
+        for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    blocks.push_back({0x4f22,0x4f17,0x0712});
+    // 477 existing + 73 new blocks, 128 contexts per block.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
@@ -206,7 +218,7 @@ int main(int argc,char** argv) {
                     }
                 }
             }
-            if(block>=address_blocks){
+            if(block>=address_blocks && block<pcrel_blocks){
                 const uint16_t w=words[0],top=w&0xf000,high=w&0xff00,low=w&0xf00f;
                 const unsigned n=(w>>8)&15,m=(w>>4)&15;
                 // Vary the accessed address, including the last aligned word.
@@ -233,6 +245,32 @@ int main(int argc,char** argv) {
                     c.gbr=target-width*(w&255);
                 }
             }
+            if(block>=pcrel_blocks && block<byte_blocks){
+                const uint16_t w=words[0],top=w&0xf000;
+                const uint32_t disp=w&255;
+                if(top==0x9000||top==0xd000){
+                    const uint32_t width=top==0x9000?2:4;
+                    // Place the instruction before test RAM, and its literal at RAM start.
+                    // Long loads also exercise PC with bit 1 set.
+                    c.pc=data_base-4-disp*width;
+                    if(width==4&&(trial&1))c.pc+=2;
+                    mem.write16(c.pc,w);
+                }else{
+                    c.pc=base+2*(trial%32);
+                    mem.write16(c.pc,w);
+                }
+            }else if(block>=byte_blocks && block<special_blocks){
+                c.r[0]=trial&1?uint32_t(-32):uint32_t(28);
+                c.gbr=data_base+(trial%64)-c.r[0];
+            }else if(block>=special_blocks){
+                c.gbr=random();c.fpul=random();
+                const uint16_t w=words[0],kind=w&0xf0ff;
+                const unsigned n=(w>>8)&15;
+                if(words.size()>1||kind==0x4022||kind==0x4013||kind==0x4052)
+                    c.r[n]=data_base+4+4*(trial%16);
+                else if(kind==0x4026||kind==0x4017||kind==0x4056)
+                    c.r[n]=data_base+4*(trial%16);
+            }
             auto before=c;
             devinterp::Options opts;
             opts.call_translated=false;
@@ -241,7 +279,7 @@ int main(int argc,char** argv) {
             devinterp::Stats stats;
             const auto stop=devinterp::run(c,mem,0x8c030000,opts,&stats);
             if(stop!=devinterp::Stop::StepLimit || stats.instructions!=words.size() ||
-               ((block<flow_blocks||block>=fpu_blocks) && c.pc!=base+uint32_t(words.size()*2)) ||
+               ((block<flow_blocks||block>=fpu_blocks) && c.pc!=before.pc+uint32_t(words.size()*2)) ||
                c.cycles<before.cycles+words.size() || c.cycles>before.cycles+words.size()+1 || stats.native_calls!=0) {
                 std::cerr<<"Interpreter failed at case "<<count<<" pc=0x"<<std::hex<<c.pc
                          <<" steps="<<std::dec<<stats.instructions<<" cycles="<<c.cycles<<"\n";return 1;
@@ -260,7 +298,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=477*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=550*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

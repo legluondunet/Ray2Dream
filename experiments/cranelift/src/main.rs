@@ -50,7 +50,7 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool) }
 #[derive(Clone,Copy,Debug)]
 enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
@@ -67,6 +67,9 @@ fn decode(w: u16) -> Result<Op,String> {
         0xc400=>return Ok(AddrMem(1,true,AddressMode::Gbr)),
         0xc500=>return Ok(AddrMem(2,true,AddressMode::Gbr)),
         0xc600=>return Ok(AddrMem(4,true,AddressMode::Gbr)),
+        0xc700=>return Ok(Mova),
+        0xcc00=>return Ok(ByteLogic(0)),0xcd00=>return Ok(ByteLogic(1)),
+        0xce00=>return Ok(ByteLogic(2)),0xcf00=>return Ok(ByteLogic(3)),
         0x8800=>return Ok(EqI),0xc800=>return Ok(TstI),0xc900=>return Ok(AndI),
         0xca00=>return Ok(XorI),0xcb00=>return Ok(OrI),_=>{}
     }
@@ -74,6 +77,7 @@ fn decode(w: u16) -> Result<Op,String> {
         0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT,
         _ => match w & 0xf000 {
             0xe000 => MovI, 0x7000 => AddI,
+            0x9000=>PcLoad(2),0xd000=>PcLoad(4),
             0x1000=>AddrMem(4,false,AddressMode::Disp4Long),
             0x5000=>AddrMem(4,true,AddressMode::Disp4Long),
             _ => match w & 0xf00f {
@@ -96,6 +100,10 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
                     0x0012=>StcGbr,0x401e=>LdcGbr,
+                    0x005a=>Special(35,false,false),0x405a=>Special(35,true,false),
+                    0x4022=>Special(PR,false,true),0x4026=>Special(PR,true,true),
+                    0x4013=>Special(GBR,false,true),0x4017=>Special(GBR,true,true),
+                    0x4052=>Special(35,false,true),0x4056=>Special(35,true,true),
                     0x4010 => Dt, 0x0029 => MovT, 0x002a => StsPr, 0x402a => LdsPr,
                     0x4000|0x4020 => Shll, 0x4001 => Shlr, 0x4021 => Shar,
                     0x4011=>Pz,0x4015=>Pl,
@@ -196,7 +204,10 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
             terminal=true;
             decoded.push(None);
         }else{
-            decoded.push(Some(decode(w)?));
+            let op=decode(w)?;
+            // Hardware PC-relative semantics in delay slots require a separate validation.
+            if terminal&&matches!(op,PcLoad(_)|Mova){return Err("PC-relative delay slot not supported yet".into());}
+            decoded.push(Some(op));
         }
     }
     // Pass host callbacks at execution time; never embed their addresses in cached code.
@@ -295,6 +306,67 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
                 let insert=if left{incoming}else{b.ins().ishl_imm(incoming,31)};
                 put(&mut b,p,T,outgoing);
                 b.ins().bor(shifted,insert)
+            }
+            PcLoad(width)=>{
+                let base=if width==4{b.ins().band_imm(pc,-4)}else{pc};
+                let addr=b.ins().iadd_imm(base,4+word as u8 as i64*width as i64);
+                let w=b.ins().iconst(types::I32,width as i64);
+                let call=b.ins().call_indirect(rd,read_ptr,&[p,addr,w]);
+                let raw=b.inst_results(call)[0];
+                check_fault(&mut b,p,fault_exit);
+                if width==2{let val=b.ins().ireduce(types::I16,raw);b.ins().sextend(types::I32,val)}else{raw}
+            }
+            Mova=>{
+                let aligned=b.ins().band_imm(pc,-4);
+                let addr=b.ins().iadd_imm(aligned,4+(word as u8 as i64)*4);
+                put(&mut b,p,0,addr);continue;
+            }
+            ByteLogic(kind)=>{
+                let r0=get(&mut b,p,0);
+                let gbr=get(&mut b,p,GBR);
+                let addr=b.ins().iadd(gbr,r0);
+                let w=b.ins().iconst(types::I32,1);
+                let call=b.ins().call_indirect(rd,read_ptr,&[p,addr,w]);
+                let raw=b.inst_results(call)[0];
+                check_fault(&mut b,p,fault_exit);
+                let imm=word as u8 as i64;
+                let val=match kind{
+                    0|1=>b.ins().band_imm(raw,imm),
+                    2=>b.ins().bxor_imm(raw,imm),
+                    _=>b.ins().bor_imm(raw,imm)
+                };
+                if kind==0{
+                    let flag=b.ins().icmp_imm(IntCC::Equal,val,0);
+                    let t=b.ins().uextend(types::I32,flag);
+                    put(&mut b,p,T,t);
+                }else{
+                    b.ins().call_indirect(wr,write_ptr,&[p,addr,w,val]);
+                    check_fault(&mut b,p,fault_exit);
+                }
+                continue;
+            }
+            Special(reg,load,stack)=>{
+                if !stack{
+                    if load{put(&mut b,p,reg,a);continue;}
+                    get(&mut b,p,reg)
+                }else{
+                    let w=b.ins().iconst(types::I32,4);
+                    if load{
+                        let call=b.ins().call_indirect(rd,read_ptr,&[p,a,w]);
+                        let raw=b.inst_results(call)[0];
+                        check_fault(&mut b,p,fault_exit);
+                        put(&mut b,p,reg,raw);
+                        let next=b.ins().iadd_imm(a,4);
+                        put(&mut b,p,n,next);
+                    }else{
+                        let addr=b.ins().iadd_imm(a,-4);
+                        let val=get(&mut b,p,reg);
+                        b.ins().call_indirect(wr,write_ptr,&[p,addr,w,val]);
+                        check_fault(&mut b,p,fault_exit);
+                        put(&mut b,p,n,addr);
+                    }
+                    continue;
+                }
             }
             StcGbr=>get(&mut b,p,GBR),
             LdcGbr=>{put(&mut b,p,GBR,a);continue;}
@@ -544,8 +616,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(114,0,41816,59001,209){
-        return Err("unexpected prototype 11 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(129,0,51416,59001,209){
+        return Err("unexpected prototype 12 coverage; review decoder changes".into());
     }
     Ok(())
 }
