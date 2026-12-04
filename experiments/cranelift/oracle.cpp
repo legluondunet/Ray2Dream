@@ -119,14 +119,23 @@ int main(int argc,char** argv) {
     for(uint16_t word:{0x005a,0x405a,0x4022,0x4026,0x4013,0x4017,0x4052,0x4056})
         for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
     blocks.push_back({0x4f22,0x4f17,0x0712});
-    // 477 existing + 73 new blocks, 128 contexts per block.
+    const size_t arithmetic_blocks=blocks.size();
+    for(uint16_t word:{0x300e,0x300a,0x600a,0x300f,0x300b,0x400c,0x400d,
+                       0x200c,0x0007,0x200e,0x200f,0x3005,0x300d})
+        for(uint16_t pair:{0x0120,0x0110,0x0f00,0x00f0})blocks.push_back({uint16_t(word|pair)});
+    blocks.push_back({0x0028});
+    for(uint16_t word:{0x000a,0x400a,0x001a,0x401a,0x4002,0x4006,0x4012,0x4016})
+        for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    blocks.push_back({0x312d,0x030a,0x041a,0x0028});
+    blocks.push_back({0x4f02,0x4f16,0x031a});
+    // 550 existing + 79 arithmetic blocks, 128 contexts per block.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
         for(float v:c.fr)dst<<' '<<std::bit_cast<uint32_t>(v);
         dst<<' '<<c.fpul<<' '<<c.fpscr;
         for(float v:c.xf)dst<<' '<<std::bit_cast<uint32_t>(v);
-        dst<<' '<<c.gbr;
+        dst<<' '<<c.gbr<<' '<<c.mach<<' '<<c.macl;
     };
     size_t count=0;
     for(size_t block=0;block<blocks.size();++block) {
@@ -262,7 +271,7 @@ int main(int argc,char** argv) {
             }else if(block>=byte_blocks && block<special_blocks){
                 c.r[0]=trial&1?uint32_t(-32):uint32_t(28);
                 c.gbr=data_base+(trial%64)-c.r[0];
-            }else if(block>=special_blocks){
+            }else if(block>=special_blocks && block<arithmetic_blocks){
                 c.gbr=random();c.fpul=random();
                 const uint16_t w=words[0],kind=w&0xf0ff;
                 const unsigned n=(w>>8)&15;
@@ -270,6 +279,24 @@ int main(int argc,char** argv) {
                     c.r[n]=data_base+4+4*(trial%16);
                 else if(kind==0x4026||kind==0x4017||kind==0x4056)
                     c.r[n]=data_base+4*(trial%16);
+            }
+            if(block>=arithmetic_blocks){
+                c.mach=random();c.macl=random();
+                const uint16_t w=words[0],kind=w&0xf0ff,low=w&0xf00f;
+                const unsigned n=(w>>8)&15,m=(w>>4)&15;
+                if(kind==0x4002||kind==0x4012)
+                    c.r[n]=data_base+4+4*(trial%16);
+                else if(kind==0x4006||kind==0x4016)
+                    c.r[n]=data_base+4*(trial%16);
+                else if(low==0x400c||low==0x400d){
+                    constexpr uint32_t shifts[]={0,1,2,31,32,33,63,64,0xffffffffu,0xfffffffeu,0xffffffe1u,0xffffffe0u,0xffffffdfu,0x80000000u,0x80000001u,0x7fffffffu};
+                    if(n!=m)c.r[n]=edges[(trial/16)%8];
+                    c.r[m]=shifts[trial%16];
+                }else if(words.size()==1&&w!=0x0028&&
+                    kind!=0x000a&&kind!=0x001a&&kind!=0x400a&&kind!=0x401a&&trial<64){
+                    c.r[n]=edges[trial/8];c.r[m]=edges[trial%8];
+                    c.t=(trial/4)&1;c.sr=c.t;
+                }
             }
             auto before=c;
             devinterp::Options opts;
@@ -298,7 +325,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=550*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=629*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

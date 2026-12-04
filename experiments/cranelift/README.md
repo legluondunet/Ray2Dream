@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 12
+# SH-4 / Cranelift feasibility experiment 13
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -45,3 +45,7 @@ Prototype 10 passed 46,720 AOT comparisons per OS and the exhaustive decoder aud
 ## Prototype 12: literal loads, byte logic and stack transfers
 
 Prototype 11 passed 61,568 AOT comparisons per OS, including 114/209 recognized forms. Prototype 12 adds 15 forms: MOV.W/MOV.L PC-relative, MOVA, four GBR-relative byte logical operations, general-register FPUL transfers, and six stack transfers for PR/GBR/FPUL. The 73 new blocks add 9,344 differential cases; total 70,400 block cases plus 512 full-program cases per OS. Literal load tests place synthetic code before test RAM and exercise the long-word PC alignment rule; PC-relative operations in delay slots are explicitly rejected until separately validated. Stack tests cover first/last word, R0/R7/R15, and combined push/pop. The synthetic memory callbacks remain bounded; real bus behavior, exceptions and TAS atomicity are not implemented. Expected decoder coverage: 129/209 forms, 51,416/59,001 valid encodings. No change to production runtime or state ABI.
+
+## Prototype 13: arithmetic, carry and multiply registers
+
+Prototype 12 passed 70,912 AOT comparisons per OS and 129/209 forms. Prototype 13 adds 22 forms: ADDC/SUBC/NEGC, ADDV/SUBV, SHAD/SHLD, CMP/STR, five multiply instructions, CLRMAC and eight MACH/MACL register/stack transfers. 79 new blocks add 10,112 differential cases, for 80,512 individual cases plus 512 program cases per OS. Tests include signed and unsigned boundaries, register aliases, negative shifts with zero low bits, and stack transfers. MACH/MACL are now explicit state fields; cache ABI bumped. Expected decoder coverage: 151/209 forms and 54,873/59,001 valid encodings. MAC.W/MAC.L, division step instructions, system registers and interrupts remain open. No original game content or production runtime change.

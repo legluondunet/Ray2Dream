@@ -7,12 +7,14 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const STATE_WORDS:usize=54;
-type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR.
+const STATE_WORDS:usize=56;
+type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR, MACH, MACL.
 const T:usize=16;
 const PC:usize=17;
 const PR:usize=18;
 const GBR:usize=53;
+const MACH:usize=54;
+const MACL:usize=55;
 const RAM_BASE:u32=0x8c020000;
 const RAM_SIZE:usize=64;
 type Ram=[u8;RAM_SIZE];
@@ -50,7 +52,7 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool) }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac }
 #[derive(Clone,Copy,Debug)]
 enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
@@ -74,7 +76,7 @@ fn decode(w: u16) -> Result<Op,String> {
         0xca00=>return Ok(XorI),0xcb00=>return Ok(OrI),_=>{}
     }
     let op = match w {
-        0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT,
+        0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT, 0x0028=>ClrMac,
         _ => match w & 0xf000 {
             0xe000 => MovI, 0x7000 => AddI,
             0x9000=>PcLoad(2),0xd000=>PcLoad(4),
@@ -87,6 +89,12 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x000c=>AddrMem(1,true,AddressMode::IndexedR0),
                 0x000d=>AddrMem(2,true,AddressMode::IndexedR0),
                 0x000e=>AddrMem(4,true,AddressMode::IndexedR0),
+                0x300e=>Carry(0),0x300a=>Carry(1),0x600a=>Carry(2),
+                0x300f=>Overflow(false),0x300b=>Overflow(true),
+                0x400c=>VariableShift(true),0x400d=>VariableShift(false),
+                0x200c=>CmpStr,
+                0x0007=>Mul(0),0x200e=>Mul(1),0x200f=>Mul(2),
+                0x3005=>Mul(3),0x300d=>Mul(4),
                 0x6003 => Mov, 0x300c => Add, 0x3008 => Sub,
                 0x2009 => And, 0x200b => Or, 0x200a => Xor,
                 0x6007 => Not, 0x600b => Neg, 0x3000 => Eq,
@@ -100,6 +108,10 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
                     0x0012=>StcGbr,0x401e=>LdcGbr,
+                    0x000a=>Special(MACH,false,false),0x400a=>Special(MACH,true,false),
+                    0x001a=>Special(MACL,false,false),0x401a=>Special(MACL,true,false),
+                    0x4002=>Special(MACH,false,true),0x4006=>Special(MACH,true,true),
+                    0x4012=>Special(MACL,false,true),0x4016=>Special(MACL,true,true),
                     0x005a=>Special(35,false,false),0x405a=>Special(35,true,false),
                     0x4022=>Special(PR,false,true),0x4026=>Special(PR,true,true),
                     0x4013=>Special(GBR,false,true),0x4017=>Special(GBR,true,true),
@@ -307,6 +319,83 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
                 put(&mut b,p,T,outgoing);
                 b.ins().bor(shifted,insert)
             }
+            Carry(kind)=>{
+                let t=get(&mut b,p,T);
+                let lhs=if kind==2{b.ins().iconst(types::I32,0)}else{a};
+                let tmp=if kind==0{b.ins().iadd(lhs,x)}else{b.ins().isub(lhs,x)};
+                let result=if kind==0{b.ins().iadd(tmp,t)}else{b.ins().isub(tmp,t)};
+                let c1=if kind==0{
+                    b.ins().icmp(IntCC::UnsignedLessThan,tmp,lhs)
+                }else{b.ins().icmp(IntCC::UnsignedLessThan,lhs,tmp)};
+                let c2=if kind==0{
+                    b.ins().icmp(IntCC::UnsignedLessThan,result,tmp)
+                }else{b.ins().icmp(IntCC::UnsignedLessThan,tmp,result)};
+                let flag=b.ins().bor(c1,c2);
+                let flag=b.ins().uextend(types::I32,flag);
+                put(&mut b,p,T,flag);
+                result
+            }
+            Overflow(sub)=>{
+                let result=if sub{b.ins().isub(a,x)}else{b.ins().iadd(a,x)};
+                let signs=b.ins().bxor(a,x);
+                let signs=if sub{signs}else{b.ins().bnot(signs)};
+                let changed=b.ins().bxor(a,result);
+                let overflow=b.ins().band(signs,changed);
+                let flag=b.ins().ushr_imm(overflow,31);
+                put(&mut b,p,T,flag);
+                result
+            }
+            VariableShift(arithmetic)=>{
+                let negative=b.ins().icmp_imm(IntCC::SignedLessThan,x,0);
+                let count=b.ins().band_imm(x,31);
+                let left=b.ins().ishl(a,count);
+                let neg_count=b.ins().ineg(count);
+                let right=if arithmetic{b.ins().sshr(a,neg_count)}else{b.ins().ushr(a,neg_count)};
+                let full=if arithmetic{b.ins().sshr_imm(a,31)}else{b.ins().iconst(types::I32,0)};
+                let zero=b.ins().icmp_imm(IntCC::Equal,count,0);
+                let right=b.ins().select(zero,full,right);
+                b.ins().select(negative,right,left)
+            }
+            CmpStr=>{
+                let diff=b.ins().bxor(a,x);
+                let mut found=b.ins().iconst(types::I8,0);
+                for i in 0..4{
+                    let byte=b.ins().ushr_imm(diff,i*8);
+                    let byte=b.ins().ireduce(types::I8,byte);
+                    let eq=b.ins().icmp_imm(IntCC::Equal,byte,0);
+                    found=b.ins().bor(found,eq);
+                }
+                let flag=b.ins().uextend(types::I32,found);
+                put(&mut b,p,T,flag);continue;
+            }
+            Mul(kind)=>{
+                let (lhs,rhs)=match kind{
+                    1|2=>{
+                        let lhs=b.ins().ireduce(types::I16,a);
+                        let rhs=b.ins().ireduce(types::I16,x);
+                        if kind==1{
+                            (b.ins().uextend(types::I32,lhs),b.ins().uextend(types::I32,rhs))
+                        }else{
+                            (b.ins().sextend(types::I32,lhs),b.ins().sextend(types::I32,rhs))
+                        }
+                    }
+                    3=>(b.ins().uextend(types::I64,a),b.ins().uextend(types::I64,x)),
+                    4=>(b.ins().sextend(types::I64,a),b.ins().sextend(types::I64,x)),
+                    _=>(a,x)
+                };
+                let product=b.ins().imul(lhs,rhs);
+                if kind>=3{
+                    let high=b.ins().ushr_imm(product,32);
+                    let high=b.ins().ireduce(types::I32,high);
+                    let low=b.ins().ireduce(types::I32,product);
+                    put(&mut b,p,MACH,high);put(&mut b,p,MACL,low);
+                }else{put(&mut b,p,MACL,product);}
+                continue;
+            }
+            ClrMac=>{
+                let zero=b.ins().iconst(types::I32,0);
+                put(&mut b,p,MACH,zero);put(&mut b,p,MACL,zero);continue;
+            }
             PcLoad(width)=>{
                 let base=if width==4{b.ins().band_imm(pc,-4)}else{pc};
                 let addr=b.ins().iadd_imm(base,4+word as u8 as i64*width as i64);
@@ -498,7 +587,7 @@ fn parse_ram(s:&str)->Result<Ram,Box<dyn std::error::Error>>{
 }
 fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
     let source=std::fs::read_to_string(path)?;
-    if source.len()>64*1024*1024 { return Err("oracle file too large".into()); }
+    if source.len()>96*1024*1024 { return Err("oracle file too large".into()); }
     let mut cases=Vec::new();
     for line in source.lines() {
         let mut it=line.split_whitespace();
@@ -616,8 +705,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(129,0,51416,59001,209){
-        return Err("unexpected prototype 12 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(151,0,54873,59001,209){
+        return Err("unexpected prototype 13 coverage; review decoder changes".into());
     }
     Ok(())
 }
