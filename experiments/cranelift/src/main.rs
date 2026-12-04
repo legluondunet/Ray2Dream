@@ -7,7 +7,8 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-type State = [u32; 19]; // R0..R15, cached T, PC, PR. Explicit ABI, not a Ctx cast.
+const STATE_WORDS:usize=37;
+type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR.
 const T:usize=16;
 const PC:usize=17;
 const PR:usize=18;
@@ -21,6 +22,7 @@ type Write=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
 type Native=unsafe extern "C" fn(*mut Machine,Read,Write);
 mod aot;
 mod dispatch;
+mod fpu;
 fn ram_offset(addr:u32,width:u32)->Option<usize>{
     if !matches!(width,1|2|4){return None;}
     let offset=addr.checked_sub(RAM_BASE)? as usize;
@@ -47,9 +49,10 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op) }
 fn decode(w: u16) -> Result<Op,String> {
     use Op::*;
+    if w&0xf000==0xf000{return fpu::decode(w).map(Fpu);}
     let op = match w {
         0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT,
         _ => match w & 0xf000 {
@@ -200,6 +203,7 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
         let a = get(&mut b,p,n);
         let x = get(&mut b,p,m);
         let v = match op {
+            Fpu(op)=>{fpu::emit(&mut b,p,n,m,op,fault_exit);continue;}
             MovI => b.ins().iconst(types::I32, imm),
             AddI => b.ins().iadd_imm(a,imm),
             Mov => x, Add => b.ins().iadd(a,x), Sub => b.ins().isub(a,x),
@@ -299,8 +303,8 @@ fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
         if !(1..=64).contains(&n) { return Err("invalid word count".into()); }
         let mut words=Vec::with_capacity(n);
         for _ in 0..n { words.push(u16::from_str_radix(it.next().ok_or("missing word")?,16)?); }
-        let mut input=[0;19];
-        let mut expected=[0;19];
+        let mut input=[0;STATE_WORDS];
+        let mut expected=[0;STATE_WORDS];
         for v in input.iter_mut().chain(expected.iter_mut()) {
             *v=u32::from_str_radix(it.next().ok_or("missing state")?,16)?;
         }
@@ -326,6 +330,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     }
     let rf=compile(&mut module,&[0x6122,0xe301],ids.len())?;
     let wf=compile(&mut module,&[0x2122,0xe301],ids.len()+1)?;
+    let fp_guard=compile(&mut module,&[0xf120,0xe301],ids.len()+2)?;
     module.finalize_definitions()?;
     println!("Compiled {} unique blocks in {:.3} ms", ids.len(),start.elapsed().as_secs_f64()*1000.);
     let start=Instant::now();
@@ -341,7 +346,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     for(id,reg)in[(rf,2),(wf,1)]{
         let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(id))};
         for addr in [0,RAM_BASE-1,RAM_BASE+61,RAM_BASE+64,u32::MAX]{
-            let mut s=Machine{regs:[0;19],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
+            let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
             s.regs[reg]=addr;
             let before=s.regs;
             unsafe{f(&mut s,ram_read,ram_write);}
@@ -351,10 +356,19 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
         }
     }
     println!("PASS: 10 out-of-range RAM accesses stopped without writeback or subsequent instruction");
-    if compile(&mut module,&[0xffff],ids.len()+2).is_ok() { return Err("unsupported opcode accepted".into()); }
+    let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(fp_guard))};
+    for mode in [1,2,3,1<<18,1<<19,1<<20,1<<21]{
+        let mut s=Machine{regs:[0;STATE_WORDS],ram:[0;RAM_SIZE],fault:0,cycles:0};
+        s.regs[fpu::FPSCR]=mode;s.regs[fpu::FR+1]=1.0f32.to_bits();s.regs[fpu::FR+2]=2.0f32.to_bits();
+        let before=s.regs;
+        unsafe{f(&mut s,ram_read,ram_write);}
+        if s.fault!=2||s.regs!=before||s.cycles!=1{return Err("unsupported FPU mode did not stop safely".into());}
+    }
+    println!("PASS: 7 unsupported FPSCR modes stopped safely");
+    if compile(&mut module,&[0xffff],ids.len()+3).is_ok() { return Err("unsupported opcode accepted".into()); }
     println!("PASS: unsupported opcode rejected");
     for words in [&[0xa000][..],&[0xa000,0x8900][..],&[0x8900,0x0009][..],&[0xa000,0x0009,0x0009][..]]{
-        if compile(&mut module,words,ids.len()+3).is_ok(){
+        if compile(&mut module,words,ids.len()+4).is_ok(){
             return Err("malformed branch block accepted".into());
         }
     }
@@ -362,7 +376,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     Ok(())
 }
 fn self_test() -> Vec<Case> {
-    let mut input=[0;19]; input[1]=0x7fff_ffff; input[2]=1; input[PC]=0x8c010000;
+    let mut input=[0;STATE_WORDS]; input[1]=0x7fff_ffff; input[2]=1; input[PC]=0x8c010000;
     let mut expected=input;
     expected[1]=0x8000_0000; expected[3]=0xffff_ff80; expected[16]=1; expected[4]=1;
     vec![Case{words:vec![0x312c,0xe380,0x4310,0x7301,0x73ff,0x3317,0x0018,0x0429,0x0009],input,expected:{

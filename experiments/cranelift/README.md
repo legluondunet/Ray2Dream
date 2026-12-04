@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 06
+# SH-4 / Cranelift feasibility experiment 07
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -21,3 +21,7 @@ This is strictly a CI proof of concept on the same host, not a production cache 
 ## Prototype 06: complete programs and patching
 
 Prototype 05 passed 19,968 JIT and 19,968 AOT cases per OS, including cross-process cache reload. This experiment adds 512 full-program reference cases from the C++ interpreter: counted loop, call/return, load/store with indirect jump and an instruction patch. The static splitter handles direct branch targets and fallthrough; indirect destinations must already be known block entries. Native dispatch checks the guest PC and a block budget and does not compile during execution. Cache keys include all patched block words. The synthetic patch requires an exact original instruction and only accepts a supported non-branch replacement of identical width. This is not a game patch database or complete control-flow discovery. IRQs, FPU, real bus and runtime integration remain open. No original game content is required or uploaded.
+
+## Prototype 07: initial FPU lowering
+
+Prototype 06 passed 20,480 AOT comparisons per OS, including 512 complete programs. Prototype 07 adds 51 FPU blocks (6,528 differential cases): single-precision add/sub/mul/div/sqrt, ordered comparisons, moves, sign/absolute-value bit operations, constants and FPUL transfers. All tests now compare the exact 16 FR bit patterns and FPUL/FPSCR, as well as previous state. Finite arithmetic operands are bounded normal numbers or zero; comparisons and bitwise operations also cover signed zero, infinity and quiet NaN. This is intentionally restricted to FPSCR=0 with the default host floating-point environment. Seven unsupported FPSCR settings must stop without modifying the FPU state or executing subsequent instructions. Double precision, alternate banks, DN/RM, conversions, vector operations and exception flags are not implemented. The cache ABI version is bumped because the state layout changes. CI retains the previous full-program tests and both JIT/AOT comparisons. No game code involved.

@@ -2,6 +2,7 @@
 // Real Dream-Recomp interpreter oracle, only synthetic SH-4 words.
 #include "dream/runtime/devinterp/interpreter.h"
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -61,7 +62,20 @@ int main(int argc,char** argv) {
     blocks.push_back({0x0008,0x8f02,0x0018});
     blocks.push_back({0x432a,0x000b,0x7101});
     blocks.push_back({0x432a,0x042a});
-    // 122 prior blocks + 34 control/PR blocks, 128 contexts each.
+    const size_t fpu_blocks=blocks.size();
+    for(uint16_t word:{0xf000,0xf001,0xf002,0xf003,0xf004,0xf005,0xf00c})
+        for(uint16_t pair:{0x0120,0x0110,0x0f00,0x00f0})blocks.push_back({uint16_t(word|pair)});
+    for(uint16_t word:{0xf04d,0xf05d,0xf06d,0xf08d,0xf09d,0xf00d,0xf01d})
+        for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    blocks.push_back({0xf08d,0xf19d,0xf010,0xf014,0x0229,0xf01d,0xf30d});
+    blocks.push_back({0xf19d,0xf24d,0xf12c,0xf150,0xf15d,0xf06d});
+    // 156 existing + 51 FPU blocks, 128 contexts per block.
+    constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
+    constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
+    auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
+        for(float v:c.fr)dst<<' '<<std::bit_cast<uint32_t>(v);
+        dst<<' '<<c.fpul<<' '<<c.fpscr;
+    };
     size_t count=0;
     for(size_t block=0;block<blocks.size();++block) {
         const auto& words=blocks[block];
@@ -82,7 +96,7 @@ int main(int argc,char** argv) {
                 ram[k]=uint8_t(trial<64?edges[(trial+k)%8]:random());
                 mem.write8(data_base+k,ram[k]);
             }
-            if(block>=flow_blocks){
+            if(block>=flow_blocks && block<fpu_blocks){
                 c.r[1]=base+0x40+2*(trial%32);
                 c.r[2]=trial&1?uint32_t(-16):uint32_t(16);
                 c.r[3]=base+0x100+2*(trial%32);
@@ -90,6 +104,24 @@ int main(int argc,char** argv) {
             c.t=trial&1; c.sr=c.t; c.pc=base; c.next_event=UINT64_MAX;
             c.pr=base+0x80+2*(trial%32);
             c.cycles=(trial&1)?uint64_t(0xffffffff)-trial%4:0;
+            if(block>=fpu_blocks){
+                const uint16_t first=words[0],kind=first&0xf00f;
+                const unsigned n=(first>>8)&15,m=(first>>4)&15;
+                for(unsigned j=0;j<16;++j)c.fr[j]=finite[(trial+j)%8];
+                c.fpul=random();
+                if(words.size()==1){
+                    if(kind==0xf004||kind==0xf005||kind==0xf00c||
+                       (first&0xf0ff)==0xf04d||(first&0xf0ff)==0xf05d||
+                       (first&0xf0ff)==0xf01d){
+                        c.fr[n]=std::bit_cast<float>(special[trial%8]);
+                        if(n!=m)c.fr[m]=std::bit_cast<float>(special[(trial/8)%8]);
+                    }else if((first&0xf0ff)==0xf06d){
+                        c.fr[n]=trial%8==0?0.0f:float(1+trial%127);
+                    }else if(kind<=0xf003 && kind>=0xf000){
+                        c.fr[n]=finite[trial%8];if(n!=m)c.fr[m]=finite[(trial/8)%8];
+                    }
+                }else{for(unsigned j=0;j<16;++j)c.fr[j]=float(j+1);}
+            }
             auto before=c;
             devinterp::Options opts;
             opts.call_translated=false;
@@ -98,7 +130,7 @@ int main(int argc,char** argv) {
             devinterp::Stats stats;
             const auto stop=devinterp::run(c,mem,0x8c030000,opts,&stats);
             if(stop!=devinterp::Stop::StepLimit || stats.instructions!=words.size() ||
-               (block<flow_blocks && c.pc!=base+uint32_t(words.size()*2)) ||
+               ((block<flow_blocks||block>=fpu_blocks) && c.pc!=base+uint32_t(words.size()*2)) ||
                c.cycles<before.cycles+words.size() || c.cycles>before.cycles+words.size()+1 || stats.native_calls!=0) {
                 std::cerr<<"Interpreter failed at case "<<count<<" pc=0x"<<std::hex<<c.pc
                          <<" steps="<<std::dec<<stats.instructions<<" cycles="<<c.cycles<<"\n";return 1;
@@ -106,9 +138,10 @@ int main(int argc,char** argv) {
             out<<std::dec<<words.size()<<std::hex;
             for(auto w:words)out<<' '<<w;
             for(auto v:before.r)out<<' '<<v;
-            out<<' '<<before.t<<' '<<before.pc<<' '<<before.pr;
+            out<<' '<<before.t<<' '<<before.pc<<' '<<before.pr;put_fp(out,before);
             for(auto v:c.r)out<<' '<<v;
-            out<<' '<<c.t<<' '<<c.pc<<' '<<c.pr<<' '<<before.cycles<<' '<<c.cycles<<' '<<std::setfill('0');
+            out<<' '<<c.t<<' '<<c.pc<<' '<<c.pr;put_fp(out,c);
+            out<<' '<<before.cycles<<' '<<c.cycles<<' '<<std::setfill('0');
             for(auto v:ram)out<<std::setw(2)<<unsigned(v);
             out<<' ';
             for(unsigned k=0;k<ram.size();++k)out<<std::setw(2)<<unsigned(mem.read8(data_base+k));
@@ -116,7 +149,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=156*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=207*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);
@@ -165,9 +198,10 @@ int main(int argc,char** argv) {
             programs<<std::dec<<original.size()<<std::hex;
             for(auto w:original)programs<<' '<<w;
             for(auto v:before.r)programs<<' '<<v;
-            programs<<' '<<before.t<<' '<<before.pc<<' '<<before.pr;
+            programs<<' '<<before.t<<' '<<before.pc<<' '<<before.pr;put_fp(programs,before);
             for(auto v:ctx.r)programs<<' '<<v;
-            programs<<' '<<ctx.t<<' '<<ctx.pc<<' '<<ctx.pr<<' '<<before.cycles<<' '<<ctx.cycles<<' '<<std::setfill('0');
+            programs<<' '<<ctx.t<<' '<<ctx.pc<<' '<<ctx.pr;put_fp(programs,ctx);
+            programs<<' '<<before.cycles<<' '<<ctx.cycles<<' '<<std::setfill('0');
             for(auto v:ram)programs<<std::setw(2)<<unsigned(v);
             programs<<' ';
             for(unsigned k=0;k<ram.size();++k)programs<<std::setw(2)<<unsigned(mem.read8(data_base+k));
