@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FPU subset: FPSCR=0 or PR-only, default host FP environment.
+// FPU subset: PR/SZ/FR modes, default host FP environment.
 // Not a complete SH-4 exception/rounding/bank implementation.
 use super::{get,put,Machine,T};
 use cranelift_frontend::FunctionBuilder;
@@ -9,6 +9,9 @@ const FPUL:usize=35;
 pub(super) const FPSCR:usize=36;
 const XF:usize=37;
 const PR_MODE:i64=1<<19;
+pub(super) const SZ_MODE:i64=1<<20;
+pub(super) const FR_MODE:i64=1<<21;
+const MODE_MASK:i64=PR_MODE|SZ_MODE|FR_MODE;
 #[derive(Clone,Copy,Debug)]
 pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds,Float,Trc,Ipr,Trv,CnvSd,CnvDs}
 pub(super) fn decode(w:u16)->Result<Op,String>{
@@ -107,9 +110,60 @@ fn emit_double(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op){
     };
     set_dr(b,p,n,result);
 }
+// Reject unsupported rounding, denormal and exception bits before changing state.
+fn guard_mode(b:&mut FunctionBuilder,p:Value,mode:Value,exit:Block){
+    let unknown=b.ins().band_imm(mode,!MODE_MASK);
+    let valid=b.create_block();let invalid=b.create_block();
+    let ok=b.ins().icmp_imm(IntCC::Equal,unknown,0);
+    b.ins().brif(ok,valid,&[],invalid,&[]);
+    b.switch_to_block(invalid);b.seal_block(invalid);
+    let fault=b.ins().iconst(types::I32,2);
+    b.ins().store(MemFlags::new(),fault,p,std::mem::offset_of!(Machine,fault) as i32);
+    b.ins().jump(exit,&[]);
+    b.switch_to_block(valid);b.seal_block(valid);
+}
+pub(super) fn set_mode(b:&mut FunctionBuilder,p:Value,value:Value,exit:Block){
+    let value=b.ins().band_imm(value,0x003fffff);
+    guard_mode(b,p,value,exit);
+    let old=get(b,p,FPSCR);
+    let changed=b.ins().bxor(old,value);
+    let changed=b.ins().band_imm(changed,FR_MODE);
+    let swap=b.ins().icmp_imm(IntCC::NotEqual,changed,0);
+    let swap_block=b.create_block();let done=b.create_block();
+    b.ins().brif(swap,swap_block,&[],done,&[]);
+    b.switch_to_block(swap_block);b.seal_block(swap_block);
+    for i in 0..16{
+        let front=get(b,p,FR+i);let back=get(b,p,XF+i);
+        put(b,p,FR+i,back);put(b,p,XF+i,front);
+    }
+    b.ins().jump(done,&[]);
+    b.switch_to_block(done);b.seal_block(done);
+    put(b,p,FPSCR,value);
+}
+fn pair_index(field:usize)->usize{
+    (if field&1!=0{XF}else{FR})+(field&14)
+}
+fn move_reg(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,mode:Value){
+    let sz=b.ins().band_imm(mode,SZ_MODE);
+    let pair=b.ins().icmp_imm(IntCC::NotEqual,sz,0);
+    let wide=b.create_block();let single=b.create_block();let done=b.create_block();
+    b.ins().brif(pair,wide,&[],single,&[]);
+    b.switch_to_block(wide);b.seal_block(wide);
+    let src=pair_index(m);let dst=pair_index(n);
+    let hi=get(b,p,src);let lo=get(b,p,src+1);
+    put(b,p,dst,hi);put(b,p,dst+1,lo);
+    b.ins().jump(done,&[]);
+    b.switch_to_block(single);b.seal_block(single);
+    let value=get(b,p,FR+m);put(b,p,FR+n,value);
+    b.ins().jump(done,&[]);
+    b.switch_to_block(done);b.seal_block(done);
+}
 pub(super) fn emit(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op,exit:Block){
     use self::Op::*;
     let fpscr=get(b,p,FPSCR);
+    guard_mode(b,p,fpscr,exit);
+    if matches!(op,Mov){move_reg(b,p,n,m,fpscr);return;}
+    let precision=b.ins().band_imm(fpscr,PR_MODE);
     let binary=matches!(op,Add|Sub|Mul|Div|Eq|Gt);
     let double_only=matches!(op,CnvSd|CnvDs);
     let double_ok=n%2==0&&(!binary||m%2==0)&&(binary||matches!(op,Sqrt|Float|Trc|CnvSd|CnvDs));
@@ -118,11 +172,11 @@ pub(super) fn emit(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op,exit:Blo
     let double=b.create_block();
     let invalid=b.create_block();
     let done=b.create_block();
-    let is_single=b.ins().icmp_imm(IntCC::Equal,fpscr,0);
+    let is_single=b.ins().icmp_imm(IntCC::Equal,precision,0);
     let other=b.create_block();
     b.ins().brif(is_single,if single_ok{single}else{invalid},&[],other,&[]);
     b.switch_to_block(other);b.seal_block(other);
-    let is_double=b.ins().icmp_imm(IntCC::Equal,fpscr,PR_MODE);
+    let is_double=b.ins().icmp_imm(IntCC::Equal,precision,PR_MODE);
     b.ins().brif(is_double,if double_ok{double}else{invalid},&[],invalid,&[]);
     b.switch_to_block(invalid);b.seal_block(invalid);
     let fault=b.ins().iconst(types::I32,2);

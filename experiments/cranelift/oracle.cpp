@@ -136,7 +136,16 @@ int main(int argc,char** argv) {
     blocks.push_back({0x0019,0x3124,0x4124,0x3124,0x0302});
     blocks.push_back({0x2127,0x3124,0x3124,0x0302});
     blocks.push_back({0x0058,0x012f,0x030a,0x041a,0x0048});
-    // 629 existing + 25 division/MAC blocks, 128 contexts per block.
+    const size_t mode_blocks=blocks.size();
+    blocks.push_back({0xf3fd});blocks.push_back({0xfbfd});
+    for(uint16_t word:{0x006a,0x406a,0x4062,0x4066})
+        for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    // Exercise all front/back pair directions and pair aliases.
+    for(uint16_t pair:{0x0240,0x0250,0x0340,0x0350,0x0220,0x0330,0x0f00,0x00f0})
+        blocks.push_back({uint16_t(0xf00c|pair)});
+    blocks.push_back({0xfbfd,0xf3fd,0xf23c,0xf3fd,0xfbfd});
+    blocks.push_back({0x416a,0xf24c,0x026a});
+    // 654 existing + 24 mode/register-pair blocks, 128 contexts per block.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
@@ -306,7 +315,7 @@ int main(int argc,char** argv) {
                     c.t=(trial/4)&1;c.sr=c.t;
                 }
             }
-            if(block>=division_blocks){
+            if(block>=division_blocks && block<mode_blocks){
                 c.sr=(trial&1)|((trial&2)?sh4::SR_S:0)|((trial&4)?sh4::SR_Q:0)|((trial&8)?sh4::SR_M:0)|0x40000000u;
                 c.t=trial&1;
                 c.mach=random()&0x3fffffffu;c.macl=random();
@@ -337,6 +346,25 @@ int main(int argc,char** argv) {
                     if(trial<64){c.r[n]=edges[trial/8];c.r[m]=edges[trial%8];}
                 }
             }
+            if(block>=mode_blocks){
+                constexpr uint32_t modes[]={0,sh4::FPSCR_PR,sh4::FPSCR_SZ,sh4::FPSCR_FR,
+                    sh4::FPSCR_PR|sh4::FPSCR_SZ,sh4::FPSCR_PR|sh4::FPSCR_FR,
+                    sh4::FPSCR_SZ|sh4::FPSCR_FR,sh4::FPSCR_PR|sh4::FPSCR_SZ|sh4::FPSCR_FR};
+                c.fpscr=modes[trial%8];
+                for(unsigned j=0;j<16;++j){
+                    c.fr[j]=std::bit_cast<float>(random());
+                    c.xf[j]=std::bit_cast<float>(random());
+                }
+                const uint16_t w=words[0],kind=w&0xf0ff;
+                const unsigned n=(w>>8)&15;
+                if(kind==0x406a)c.r[n]=modes[(trial/8)%8]|(trial&64?0xffc00000u:0);
+                if(kind==0x4062)c.r[n]=data_base+4+4*(trial%16);
+                if(kind==0x4066){
+                    c.r[n]=data_base+4*(trial%16);
+                    mem.write32(c.r[n],modes[(trial/8)%8]|(trial&64?0xffc00000u:0));
+                    for(unsigned k=0;k<ram.size();++k)ram[k]=mem.read8(data_base+k);
+                }
+            }
             auto before=c;
             devinterp::Options opts;
             opts.call_translated=false;
@@ -364,7 +392,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=654*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=678*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

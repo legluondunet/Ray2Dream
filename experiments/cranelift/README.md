@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 14
+# SH-4 / Cranelift feasibility experiment 15
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -53,3 +53,7 @@ Prototype 12 passed 70,912 AOT comparisons per OS and 129/209 forms. Prototype 1
 ## Prototype 14: division steps and multiply-accumulate
 
 Prototype 13 passed 81,024 AOT comparisons on Linux (Windows validation was still running when development started). Prototype 14 adds eight instruction forms: DIV0U, DIV0S, DIV1, CLRS, SETS, STC SR, MAC.W and MAC.L. The status register is stored without the separately cached T flag. The division implementation preserves Q/M and uses the existing interpreter truth table; MAC handles register aliasing and signed saturation. Tests include 25 new blocks (3,200 cases), status combinations, boundary operands, memory aliasing, and multi-instruction sequences. Expected coverage is 159/209 forms and 55,916/59,001 encodings. Cache ABI bumped. Full SR writes, bank switching, interrupt scheduling, exact memory fault semantics, and real hardware remain outside the experiment.
+
+## Prototype 15: floating register banks and pair mode
+
+Prototype 14 passed 84,224 AOT cases per OS, including the complete Prototype 13 regression suite. Prototype 15 adds FRCHG, FSCHG and four FPSCR register/stack transfers, and extends FMOV register-to-register to SZ=1 pair moves across FR/XF banks. Mode writes mask reserved bits and reject unsupported defined bits before committing the new mode; FR transitions swap the banks. Arithmetic precision selection is independent of SZ and FR. The 24 new blocks add 3,072 differential cases (86,784 individual plus 512 complete-program tests). All eight combinations of PR/SZ/FR are exercised for the register and mode operations; old unsupported-mode guards remain, updated for the supported bits. Expected coverage 165/209 forms, 55,982/59,001 words. RM/DN and exception flags remain unsupported, as do floating memory transfers and full interrupt handling. Cache version bumped for changed lowering; no game engine changes.

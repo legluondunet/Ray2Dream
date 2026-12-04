@@ -53,11 +53,13 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32) }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool) }
 #[derive(Clone,Copy,Debug)]
 enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
     use Op::*;
+    if w==0xf3fd{return Ok(FpMode(false));}
+    if w==0xfbfd{return Ok(FpMode(true));}
     if w&0xf000==0xf000{return fpu::decode(w).map(Fpu);}
     match w&0xff00 {
         0x8000=>return Ok(AddrMem(1,false,AddressMode::Disp4R0)),
@@ -115,6 +117,8 @@ fn decode(w: u16) -> Result<Op,String> {
                     0x001a=>Special(MACL,false,false),0x401a=>Special(MACL,true,false),
                     0x4002=>Special(MACH,false,true),0x4006=>Special(MACH,true,true),
                     0x4012=>Special(MACL,false,true),0x4016=>Special(MACL,true,true),
+                    0x006a=>Special(fpu::FPSCR,false,false),0x406a=>FpWrite(false),
+                    0x4062=>Special(fpu::FPSCR,false,true),0x4066=>FpWrite(true),
                     0x005a=>Special(35,false,false),0x405a=>Special(35,true,false),
                     0x4022=>Special(PR,false,true),0x4026=>Special(PR,true,true),
                     0x4013=>Special(GBR,false,true),0x4017=>Special(GBR,true,true),
@@ -263,6 +267,26 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
         let x = get(&mut b,p,m);
         let v = match op {
             Fpu(op)=>{fpu::emit(&mut b,p,n,m,op,fault_exit);continue;}
+            FpMode(bank)=>{
+                let old=get(&mut b,p,fpu::FPSCR);
+                let next=b.ins().bxor_imm(old,if bank{fpu::FR_MODE}else{fpu::SZ_MODE});
+                fpu::set_mode(&mut b,p,next,fault_exit);continue;
+            }
+            FpWrite(stack)=>{
+                let value=if stack{
+                    let width=b.ins().iconst(types::I32,4);
+                    let call=b.ins().call_indirect(rd,read_ptr,&[p,a,width]);
+                    let raw=b.inst_results(call)[0];
+                    check_fault(&mut b,p,fault_exit);
+                    raw
+                }else{a};
+                fpu::set_mode(&mut b,p,value,fault_exit);
+                if stack{
+                    let next=b.ins().iadd_imm(a,4);
+                    put(&mut b,p,n,next);
+                }
+                continue;
+            }
             SwapB=>{
                 let hi=b.ins().band_imm(x,0xffff0000u32 as i32 as i64);
                 let lo=b.ins().band_imm(x,255);
@@ -767,7 +791,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     }
     println!("PASS: 10 out-of-range RAM accesses stopped without writeback or subsequent instruction");
     let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(fp_guard))};
-    for mode in [1,2,3,1<<18,1<<19,1<<20,1<<21,(1<<19)|(1<<18)]{
+    for mode in [1,2,3,1<<18,1<<19,1<<2,1<<22,(1<<19)|(1<<18)]{
         let mut s=Machine{regs:[0;STATE_WORDS],ram:[0;RAM_SIZE],fault:0,cycles:0};
         s.regs[fpu::FPSCR]=mode;s.regs[fpu::FR+1]=1.0f32.to_bits();s.regs[fpu::FR+2]=2.0f32.to_bits();
         let before=s.regs;
@@ -823,8 +847,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(159,0,55916,59001,209){
-        return Err("unexpected prototype 14 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(165,0,55982,59001,209){
+        return Err("unexpected prototype 15 coverage; review decoder changes".into());
     }
     Ok(())
 }
