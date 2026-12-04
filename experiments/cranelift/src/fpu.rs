@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // First FPU subset: FPSCR=0, IEEE binary32 on a host using default FP environment.
 // Not a complete SH-4 exception/rounding/bank implementation.
-use super::*;
-use cranelift_codegen::ir::{Block,condcodes::FloatCC};
+use super::{get,put,Machine,T};
+use cranelift_frontend::FunctionBuilder;
+use cranelift_codegen::ir::{types,Block,InstBuilder,MemFlags,Value,condcodes::{FloatCC,IntCC}};
 pub(super) const FR:usize=19;
 const FPUL:usize=35;
 pub(super) const FPSCR:usize=36;
 #[derive(Clone,Copy,Debug)]
 pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds}
 pub(super) fn decode(w:u16)->Result<Op,String>{
-    use Op::*;
+    use self::Op::*;
     Ok(match w&0xf00f{
         0xf000=>Add,0xf001=>Sub,0xf002=>Mul,0xf003=>Div,
         0xf004=>Eq,0xf005=>Gt,0xf00c=>Mov,
@@ -21,7 +22,7 @@ pub(super) fn decode(w:u16)->Result<Op,String>{
     })
 }
 pub(super) fn emit(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op,exit:Block){
-    use Op::*;
+    use self::Op::*;
     // Until FPSCR/banked-register support is implemented, reject all other modes.
     let fpscr=get(b,p,FPSCR);
     let ok=b.ins().icmp_imm(IntCC::Equal,fpscr,0);
