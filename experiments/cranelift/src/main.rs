@@ -7,8 +7,8 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const STATE_WORDS:usize=70;
-type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR, MACH, MACL, SR (without cached T), VBR, SSR, SPC, DBR, SGR, R_BANK0..7.
+const STATE_WORDS:usize=71;
+type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR, MACH, MACL, SR (without cached T), VBR, SSR, SPC, DBR, SGR, R_BANK0..7, poll request.
 const T:usize=16;
 const PC:usize=17;
 const PR:usize=18;
@@ -22,6 +22,7 @@ const SPC:usize=59;
 const DBR:usize=60;
 const SGR:usize=61;
 const BANK:usize=62;
+const POLL:usize=70;
 const RAM_BASE:u32=0x8c020000;
 const RAM_SIZE:usize=64;
 type Ram=[u8;RAM_SIZE];
@@ -59,7 +60,7 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool), FpMem(bool,u8) }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool), FpMem(bool,u8), SrWrite(bool), SrPush, Tas }
 #[derive(Clone,Copy,Debug)]
 enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
@@ -131,6 +132,7 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2000 => Store(1,false), 0x2001 => Store(2,false), 0x2002 => Store(4,false),
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
+                    0x400e=>SrWrite(false),0x4007=>SrWrite(true),0x4003=>SrPush,0x401b=>Tas,
                     0x0002=>StcSr,0x0012=>StcGbr,0x401e=>LdcGbr,
                     0x0022=>Special(VBR,false,false),0x402e=>Special(VBR,true,false),
                     0x4023=>Special(VBR,false,true),0x4027=>Special(VBR,true,true),
@@ -235,6 +237,32 @@ fn get(b: &mut FunctionBuilder, p: Value, r: usize) -> Value {
 }
 fn put(b: &mut FunctionBuilder, p: Value, r: usize, v: Value) {
     b.ins().store(MemFlags::new(), v, p, (r*4) as i32);
+}
+// Mirror the reference SR transition, including the request to poll interrupts.
+// The synthetic dispatcher does not deliver interrupts.
+fn write_sr(b:&mut FunctionBuilder,p:Value,value:Value){
+    let old=get(b,p,SR);
+    let delta=b.ins().bxor(old,value);
+    let rb=b.ins().band_imm(delta,0x20000000);
+    let changed=b.ins().icmp_imm(IntCC::NotEqual,rb,0);
+    let swap=b.create_block();let done=b.create_block();
+    b.ins().brif(changed,swap,&[],done,&[]);
+    b.switch_to_block(swap);b.seal_block(swap);
+    for i in 0..8{
+        let front=get(b,p,i);let back=get(b,p,BANK+i);
+        put(b,p,i,back);put(b,p,BANK+i,front);
+    }
+    b.ins().jump(done,&[]);
+    b.switch_to_block(done);b.seal_block(done);
+    let irq=b.ins().band_imm(delta,0x100000f0);
+    let requested=b.ins().icmp_imm(IntCC::NotEqual,irq,0);
+    let requested=b.ins().uextend(types::I32,requested);
+    let pending=get(b,p,POLL);
+    let pending=b.ins().bor(pending,requested);
+    put(b,p,POLL,pending);
+    let sr=b.ins().band_imm(value,0x700083f2);
+    let t=b.ins().band_imm(value,1);
+    put(b,p,SR,sr);put(b,p,T,t);
 }
 fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codegen::ir::Type) -> Result<(),Box<dyn std::error::Error>> {
     use Op::*;
@@ -422,6 +450,48 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
                 let insert=if left{incoming}else{b.ins().ishl_imm(incoming,31)};
                 put(&mut b,p,T,outgoing);
                 b.ins().bor(shifted,insert)
+            }
+            SrWrite(stack)=>{
+                let value=if stack{
+                    let width=b.ins().iconst(types::I32,4);
+                    let call=b.ins().call_indirect(rd,read_ptr,&[p,a,width]);
+                    let raw=b.inst_results(call)[0];
+                    check_fault(&mut b,p,fault_exit);
+                    raw
+                }else{a};
+                write_sr(&mut b,p,value);
+                if stack{
+                    // The interpreter increments the active register after the bank swap.
+                    let active=get(&mut b,p,n);
+                    let next=b.ins().iadd_imm(active,4);
+                    put(&mut b,p,n,next);
+                }
+                continue;
+            }
+            SrPush=>{
+                let addr=b.ins().iadd_imm(a,-4);
+                let sr=get(&mut b,p,SR);
+                let t=get(&mut b,p,T);
+                let value=b.ins().bor(sr,t);
+                let width=b.ins().iconst(types::I32,4);
+                put(&mut b,p,n,addr);
+                b.ins().call_indirect(wr,write_ptr,&[p,addr,width,value]);
+                check_fault(&mut b,p,fault_exit);
+                continue;
+            }
+            Tas=>{
+                // Single-threaded synthetic RAM only; no bus atomicity claim.
+                let width=b.ins().iconst(types::I32,1);
+                let call=b.ins().call_indirect(rd,read_ptr,&[p,a,width]);
+                let raw=b.inst_results(call)[0];
+                check_fault(&mut b,p,fault_exit);
+                let zero=b.ins().icmp_imm(IntCC::Equal,raw,0);
+                let t=b.ins().uextend(types::I32,zero);
+                let value=b.ins().bor_imm(raw,128);
+                put(&mut b,p,T,t);
+                b.ins().call_indirect(wr,write_ptr,&[p,a,width,value]);
+                check_fault(&mut b,p,fault_exit);
+                continue;
             }
             StcSr=>{
                 let sr=get(&mut b,p,SR);
@@ -924,8 +994,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(194,0,58334,59001,209){
-        return Err("unexpected prototype 17 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(198,0,58398,59001,209){
+        return Err("unexpected prototype 18 coverage; review decoder changes".into());
     }
     Ok(())
 }

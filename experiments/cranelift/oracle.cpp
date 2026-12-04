@@ -161,7 +161,13 @@ int main(int argc,char** argv) {
     blocks.push_back({0x41ae,0x02a2,0x4fa3,0x4fb7,0x03b2});
     const size_t rsqrt_blocks=blocks.size();
     for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(0xf07d|(n<<8))});
-    // 722 existing + 75 system/reciprocal square-root blocks.
+    const size_t sr_blocks=blocks.size();
+    for(uint16_t word:{0x400e,0x4007,0x4003,0x401b})
+        for(uint16_t n:{0,1,7,8,15})blocks.push_back({uint16_t(word|(n<<8))});
+    blocks.push_back({0x410e,0x0202,0x410e,0x0302});
+    blocks.push_back({0x4f03,0x4f07,0x0202});
+    blocks.push_back({0x411b,0x0229,0x411b,0x0329});
+    // 797 existing + 23 status/TAS blocks.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
@@ -171,6 +177,7 @@ int main(int argc,char** argv) {
         dst<<' '<<c.gbr<<' '<<c.mach<<' '<<c.macl<<' '<<(c.sr&~sh4::SR_T);
         dst<<' '<<c.vbr<<' '<<c.ssr<<' '<<c.spc<<' '<<c.dbr<<' '<<c.sgr;
         for(auto v:c.r_bank)dst<<' '<<v;
+        dst<<' '<<unsigned(c.next_event==0);
     };
     size_t count=0;
     for(size_t block=0;block<blocks.size();++block) {
@@ -422,13 +429,34 @@ int main(int argc,char** argv) {
                     c.r[n]=data_base+4+4*(trial%16);
                 else if(kind==0x4027||kind==0x4037||kind==0x4047||kind==0x40f6||bank==0x4087)
                     c.r[n]=data_base+4*(trial%16);
-            }else if(block>=rsqrt_blocks){
+            }else if(block>=rsqrt_blocks && block<sr_blocks){
                 // FSRRA is defined here against the reference's float sqrt and reciprocal.
                 c.fpscr=(trial&1?sh4::FPSCR_SZ:0)|(trial&2?sh4::FPSCR_FR:0);
                 const unsigned n=(words[0]>>8)&15;
                 constexpr uint32_t values[]={0,0x80000000u,0x3f800000u,0x40000000u,
                     0x40800000u,0x7f800000u,0x00800000u,0x7f7fffffu};
                 c.fr[n]=trial<64?std::bit_cast<float>(values[trial%8]):float(1+random()%1000000)*0.125f;
+            }
+            if(block>=sr_blocks){
+                constexpr uint32_t modes[]={0x40000000u,0x60000000u,0x500000f0u,0x700000f0u,
+                    0x40000303u,0x60008001u,0xffffffffu,0};
+                c.sr=(modes[trial%8]&0x700083f2u)|c.t;
+                for(auto& v:c.r_bank)v=random();
+                const uint16_t w=words[0],kind=w&0xf0ff;
+                const unsigned n=(w>>8)&15;
+                if(kind==0x400e){
+                    c.r[n]=modes[(trial/8)%8];
+                    if(words.size()>1)c.r_bank[n]=modes[(trial/16)%8];
+                }else if(kind==0x4007){
+                    c.r[n]=data_base+4*(trial%16);
+                    mem.write32(c.r[n],modes[(trial/8)%8]);
+                    for(unsigned k=0;k<ram.size();++k)ram[k]=mem.read8(data_base+k);
+                }else if(kind==0x4003)c.r[n]=data_base+4+4*(trial%16);
+                else if(kind==0x401b){
+                    c.r[n]=data_base+(trial%64);
+                    mem.write8(c.r[n],uint8_t(trial<64?trial%4:random()));
+                    for(unsigned k=0;k<ram.size();++k)ram[k]=mem.read8(data_base+k);
+                }
             }
             auto before=c;
             devinterp::Options opts;
@@ -457,7 +485,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=797*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=820*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);
