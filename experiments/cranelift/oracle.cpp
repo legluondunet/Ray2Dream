@@ -167,7 +167,11 @@ int main(int argc,char** argv) {
     blocks.push_back({0x410e,0x0202,0x410e,0x0302});
     blocks.push_back({0x4f03,0x4f07,0x0202});
     blocks.push_back({0x411b,0x0229,0x411b,0x0329});
-    // 797 existing + 23 status/TAS blocks.
+    const size_t cache_blocks=blocks.size();
+    for(uint16_t word:{0x0083,0x0093,0x00a3,0x00b3,0x00c3})
+        for(uint16_t n:{0,1,7,15})blocks.push_back({uint16_t(word|(n<<8))});
+    blocks.push_back({0x01c3,0x0183,0x0193,0x01a3,0x01b3,0x6212});
+    // 820 existing + 21 cache-operation blocks.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
@@ -437,7 +441,7 @@ int main(int argc,char** argv) {
                     0x40800000u,0x7f800000u,0x00800000u,0x7f7fffffu};
                 c.fr[n]=trial<64?std::bit_cast<float>(values[trial%8]):float(1+random()%1000000)*0.125f;
             }
-            if(block>=sr_blocks){
+            if(block>=sr_blocks && block<cache_blocks){
                 constexpr uint32_t modes[]={0x40000000u,0x60000000u,0x500000f0u,0x700000f0u,
                     0x40000303u,0x60008001u,0xffffffffu,0};
                 c.sr=(modes[trial%8]&0x700083f2u)|c.t;
@@ -456,6 +460,17 @@ int main(int argc,char** argv) {
                     c.r[n]=data_base+(trial%64);
                     mem.write8(c.r[n],uint8_t(trial<64?trial%4:random()));
                     for(unsigned k=0;k<ram.size();++k)ram[k]=mem.read8(data_base+k);
+                }
+            }
+            if(block>=cache_blocks){
+                const uint16_t w=words[0],kind=w&0xf0ff;
+                const unsigned n=(w>>8)&15;
+                if(kind==0x00c3)c.r[n]=data_base+4*(trial%16);
+                else if(kind==0x0083){
+                    // Ordinary addresses, including neighbors of the store queue range.
+                    constexpr uint32_t addresses[]={0,0x8c020000u,0xdfffffffu,0xe4000000u,0xffffffffu};
+                    c.r[n]=trial<64?addresses[trial%5]:random();
+                    if((c.r[n]&0xfc000000u)==0xe0000000u)c.r[n]^=0x04000000u;
                 }
             }
             auto before=c;
@@ -485,7 +500,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=820*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=841*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

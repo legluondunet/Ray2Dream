@@ -60,7 +60,7 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool), FpMem(bool,u8), SrWrite(bool), SrPush, Tas }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool), FpMem(bool,u8), SrWrite(bool), SrPush, Tas, Pref, CacheHint, Movca }
 #[derive(Clone,Copy,Debug)]
 enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
@@ -132,6 +132,7 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2000 => Store(1,false), 0x2001 => Store(2,false), 0x2002 => Store(4,false),
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
+                    0x0083=>Pref,0x0093|0x00a3|0x00b3=>CacheHint,0x00c3=>Movca,
                     0x400e=>SrWrite(false),0x4007=>SrWrite(true),0x4003=>SrPush,0x401b=>Tas,
                     0x0002=>StcSr,0x0012=>StcGbr,0x401e=>LdcGbr,
                     0x0022=>Special(VBR,false,false),0x402e=>Special(VBR,true,false),
@@ -476,6 +477,28 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
                 let width=b.ins().iconst(types::I32,4);
                 put(&mut b,p,n,addr);
                 b.ins().call_indirect(wr,write_ptr,&[p,addr,width,value]);
+                check_fault(&mut b,p,fault_exit);
+                continue;
+            }
+            CacheHint=>continue, // The reference runtime models OCBI/OCBP/OCBWB as no-ops.
+            Pref=>{
+                // PREF in the SH-4 store queue window has device effects.
+                // Do not silently drop it until the real bus is wired.
+                let region=b.ins().band_imm(a,0xfc000000u32 as i32 as i64);
+                let is_sq=b.ins().icmp_imm(IntCC::Equal,region,0xe0000000u32 as i32 as i64);
+                let unsupported=b.create_block();let next=b.create_block();
+                b.ins().brif(is_sq,unsupported,&[],next,&[]);
+                b.switch_to_block(unsupported);b.seal_block(unsupported);
+                let code=b.ins().iconst(types::I32,3);
+                b.ins().store(MemFlags::new(),code,p,std::mem::offset_of!(Machine,fault) as i32);
+                b.ins().jump(fault_exit,&[]);
+                b.switch_to_block(next);b.seal_block(next);
+                continue;
+            }
+            Movca=>{
+                let value=get(&mut b,p,0);
+                let width=b.ins().iconst(types::I32,4);
+                b.ins().call_indirect(wr,write_ptr,&[p,a,width,value]);
                 check_fault(&mut b,p,fault_exit);
                 continue;
             }
@@ -912,6 +935,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     let rf=compile(&mut module,&[0x6122,0xe301],ids.len())?;
     let wf=compile(&mut module,&[0x2122,0xe301],ids.len()+1)?;
     let fp_guard=compile(&mut module,&[0xf120,0xe301],ids.len()+2)?;
+    let sq_guard=compile(&mut module,&[0x0183,0xe301],ids.len()+3)?;
     module.finalize_definitions()?;
     println!("Compiled {} unique blocks in {:.3} ms", ids.len(),start.elapsed().as_secs_f64()*1000.);
     let start=Instant::now();
@@ -946,10 +970,21 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
         if s.fault!=2||s.regs!=before||s.cycles!=1{return Err("unsupported FPU mode did not stop safely".into());}
     }
     println!("PASS: 8 unsupported FPSCR modes or odd-register double operations stopped safely");
-    if compile(&mut module,&[0xffff],ids.len()+3).is_ok() { return Err("unsupported opcode accepted".into()); }
+    let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(sq_guard))};
+    for addr in [0xe0000000u32,0xe0000020,0xe3ffffe0,0xe3ffffff]{
+        let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
+        s.regs[1]=addr;
+        let before=s.regs;
+        unsafe{f(&mut s,ram_read,ram_write);}
+        if s.fault!=3||s.regs!=before||s.ram!=[0xa5;RAM_SIZE]||s.cycles!=1{
+            return Err("unimplemented store-queue PREF did not stop safely".into());
+        }
+    }
+    println!("PASS: 4 store-queue PREF addresses stopped before subsequent instruction");
+    if compile(&mut module,&[0xffff],ids.len()+4).is_ok() { return Err("unsupported opcode accepted".into()); }
     println!("PASS: unsupported opcode rejected");
     for words in [&[0xa000][..],&[0xa000,0x8900][..],&[0x8900,0x0009][..],&[0xa000,0x0009,0x0009][..]]{
-        if compile(&mut module,words,ids.len()+4).is_ok(){
+        if compile(&mut module,words,ids.len()+5).is_ok(){
             return Err("malformed branch block accepted".into());
         }
     }
@@ -994,8 +1029,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(198,0,58398,59001,209){
-        return Err("unexpected prototype 18 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(203,0,58478,59001,209){
+        return Err("unexpected prototype 19 coverage; review decoder changes".into());
     }
     Ok(())
 }
