@@ -8,7 +8,7 @@ use std::io::{Cursor,Read as IoRead,Write as IoWrite};
 use std::collections::BTreeSet;
 const MAX_FILE:usize=4*1024*1024;
 const MAX_CODE:usize=16384;
-const HEADER:&str=concat!("RAY2DREAM-AOT-TEST-8|",env!("CARGO_PKG_VERSION"),"|");
+const HEADER:&str=concat!("RAY2DREAM-AOT-TEST-9|",env!("CARGO_PKG_VERSION"),"|");
 fn tag()->String{format!("{HEADER}{}|{}|cranelift-0.116.1|abi-3ptr-state57\n",std::env::consts::OS,std::env::consts::ARCH)}
 fn keys(cases:&[Case])->BTreeSet<Vec<u16>>{cases.iter().map(|c|c.words.clone()).collect()}
 fn read_u32(c:&mut Cursor<&[u8]>)->Result<u32,Box<dyn std::error::Error>>{

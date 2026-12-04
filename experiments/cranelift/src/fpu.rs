@@ -111,7 +111,7 @@ fn emit_double(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,op:Op){
     set_dr(b,p,n,result);
 }
 // Reject unsupported rounding, denormal and exception bits before changing state.
-fn guard_mode(b:&mut FunctionBuilder,p:Value,mode:Value,exit:Block){
+pub(super) fn guard_mode(b:&mut FunctionBuilder,p:Value,mode:Value,exit:Block){
     let unknown=b.ins().band_imm(mode,!MODE_MASK);
     let valid=b.create_block();let invalid=b.create_block();
     let ok=b.ins().icmp_imm(IntCC::Equal,unknown,0);
@@ -140,7 +140,7 @@ pub(super) fn set_mode(b:&mut FunctionBuilder,p:Value,value:Value,exit:Block){
     b.switch_to_block(done);b.seal_block(done);
     put(b,p,FPSCR,value);
 }
-fn pair_index(field:usize)->usize{
+pub(super) fn pair_index(field:usize)->usize{
     (if field&1!=0{XF}else{FR})+(field&14)
 }
 fn move_reg(b:&mut FunctionBuilder,p:Value,n:usize,m:usize,mode:Value){

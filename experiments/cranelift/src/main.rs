@@ -53,13 +53,18 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool) }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool), FpMem(bool,u8) }
 #[derive(Clone,Copy,Debug)]
 enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
     use Op::*;
     if w==0xf3fd{return Ok(FpMode(false));}
     if w==0xfbfd{return Ok(FpMode(true));}
+    match w&0xf00f {
+        0xf006=>return Ok(FpMem(true,1)),0xf007=>return Ok(FpMem(false,1)),
+        0xf008=>return Ok(FpMem(true,0)),0xf009=>return Ok(FpMem(true,2)),
+        0xf00a=>return Ok(FpMem(false,0)),0xf00b=>return Ok(FpMem(false,2)),_=>{}
+    }
     if w&0xf000==0xf000{return fpu::decode(w).map(Fpu);}
     match w&0xff00 {
         0x8000=>return Ok(AddrMem(1,false,AddressMode::Disp4R0)),
@@ -266,6 +271,55 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
         let a = get(&mut b,p,n);
         let x = get(&mut b,p,m);
         let v = match op {
+            FpMem(load,mode)=>{
+                let fpscr=get(&mut b,p,fpu::FPSCR);
+                fpu::guard_mode(&mut b,p,fpscr,fault_exit);
+                let sz=b.ins().band_imm(fpscr,fpu::SZ_MODE);
+                let is_pair=b.ins().icmp_imm(IntCC::NotEqual,sz,0);
+                let pair=b.create_block();let single=b.create_block();let done=b.create_block();
+                b.ins().brif(is_pair,pair,&[],single,&[]);
+                for (block,wide) in [(pair,true),(single,false)]{
+                    b.switch_to_block(block);b.seal_block(block);
+                    let width=if wide{8}else{4};
+                    let gpr=if load{m}else{n};
+                    let fp_field=if load{n}else{m};
+                    let fp=if wide{fpu::pair_index(fp_field)}else{fpu::FR+fp_field};
+                    let base=get(&mut b,p,gpr);
+                    let addr=if mode==1{
+                        let r0=get(&mut b,p,0);b.ins().iadd(base,r0)
+                    }else if mode==2&&!load{b.ins().iadd_imm(base,-width)}else{base};
+                    let word_width=b.ins().iconst(types::I32,4);
+                    if load{
+                        let call=b.ins().call_indirect(rd,read_ptr,&[p,addr,word_width]);
+                        let hi=b.inst_results(call)[0];
+                        check_fault(&mut b,p,fault_exit);
+                        if wide{
+                            let second=b.ins().iadd_imm(addr,4);
+                            let call=b.ins().call_indirect(rd,read_ptr,&[p,second,word_width]);
+                            let lo=b.inst_results(call)[0];
+                            check_fault(&mut b,p,fault_exit);
+                            put(&mut b,p,fp+1,lo);
+                        }
+                        put(&mut b,p,fp,hi);
+                        if mode==2{let next=b.ins().iadd_imm(base,width);put(&mut b,p,gpr,next);}
+                    }else{
+                        // A second-word fault may leave a partial store.
+                        if mode==2{put(&mut b,p,gpr,addr);}
+                        let hi=get(&mut b,p,fp);
+                        b.ins().call_indirect(wr,write_ptr,&[p,addr,word_width,hi]);
+                        check_fault(&mut b,p,fault_exit);
+                        if wide{
+                            let second=b.ins().iadd_imm(addr,4);
+                            let lo=get(&mut b,p,fp+1);
+                            b.ins().call_indirect(wr,write_ptr,&[p,second,word_width,lo]);
+                            check_fault(&mut b,p,fault_exit);
+                        }
+                    }
+                    b.ins().jump(done,&[]);
+                }
+                b.switch_to_block(done);b.seal_block(done);
+                continue;
+            }
             Fpu(op)=>{fpu::emit(&mut b,p,n,m,op,fault_exit);continue;}
             FpMode(bank)=>{
                 let old=get(&mut b,p,fpu::FPSCR);
@@ -729,7 +783,7 @@ fn parse_ram(s:&str)->Result<Ram,Box<dyn std::error::Error>>{
 }
 fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
     let source=std::fs::read_to_string(path)?;
-    if source.len()>96*1024*1024 { return Err("oracle file too large".into()); }
+    if source.len()>128*1024*1024 { return Err("oracle file too large".into()); }
     let mut cases=Vec::new();
     for line in source.lines() {
         let mut it=line.split_whitespace();
@@ -749,7 +803,7 @@ fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
         if it.next().is_some() || input[16]>1 || expected[16]>1 { return Err("invalid oracle row".into()); }
         cases.push(Case{words,input,expected,cycles_in,cycles_out,ram_in,ram_out});
     }
-    if cases.is_empty() || cases.len()>100_000 { return Err("invalid oracle count".into()); }
+    if cases.is_empty() || cases.len()>120_000 { return Err("invalid oracle count".into()); }
     Ok(cases)
 }
 fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
@@ -847,8 +901,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(165,0,55982,59001,209){
-        return Err("unexpected prototype 15 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(171,0,57518,59001,209){
+        return Err("unexpected prototype 16 coverage; review decoder changes".into());
     }
     Ok(())
 }
