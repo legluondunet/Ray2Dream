@@ -39,7 +39,7 @@ jobs:
         shell: bash
         run: |
           cmake -S experiments/cranelift -B oracle-build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build oracle-build --target sh4-oracle --parallel 3
+          cmake --build oracle-build --target sh4-oracle runtime-bridge-test --parallel 3
           ./oracle-build/sh4-oracle oracle.txt programs.txt coverage.txt
       - name: Generate Windows interpreter reference
         if: runner.os == 'Windows'
@@ -47,7 +47,7 @@ jobs:
         run: |
           set -e
           cmake -S experiments/cranelift -B oracle-build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build oracle-build --target sh4-oracle --parallel 3
+          cmake --build oracle-build --target sh4-oracle runtime-bridge-test --parallel 3
           ./oracle-build/sh4-oracle.exe oracle.txt programs.txt coverage.txt
       - name: Rust toolchain (build runner only)
         shell: bash
@@ -64,6 +64,18 @@ jobs:
           "$probe" --aot-validate oracle.txt programs.txt | tee -a probe-report.txt
           "$probe" --coverage coverage.txt | tee -a probe-report.txt
           cargo +stable metadata --format-version 1 --manifest-path experiments/cranelift/Cargo.toml > cargo-metadata.json
+      - name: Linux runtime bridge
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./oracle-build/runtime-bridge-test "$PWD/experiments/cranelift/target/release/libray2dream_cranelift_bridge.so" | tee -a probe-report.txt
+      - name: Windows runtime bridge
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          ./oracle-build/runtime-bridge-test.exe "$(cygpath -w "$PWD/experiments/cranelift/target/release/ray2dream_cranelift_bridge.dll")" | tee -a probe-report.txt
       - name: Upload experiment results (no combined binary pending license review)
         uses: actions/upload-artifact@v4
         with:

@@ -138,3 +138,15 @@ pub(super) fn reload(oracle:&str,programs:&str,path:&str,digest:&str)->Result<()
     dispatch::validate(&programs,&mapped)?;
     Ok(())
 }
+
+pub(super) fn compile_bridge(words:&[u16])->Result<Mmap,Box<dyn std::error::Error>>{
+    let wanted=BTreeSet::from([words.to_vec()]);
+    let bytes=generate(&wanted)?;
+    let blocks=decode_cache(&bytes,&hash(&bytes),&wanted)?;
+    let code=blocks.get(words).ok_or("missing bridge block")?;
+    let mut mem=MmapMut::map_anon(code.len())?;
+    mem.copy_from_slice(code);
+    let mem=mem.make_exec()?;
+    flush_code(&mem)?;
+    Ok(mem)
+}

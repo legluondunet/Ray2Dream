@@ -8,3 +8,7 @@ add_subdirectory(../../native/vendor/dream-recomp dream-recomp)
 add_executable(sh4-oracle oracle.cpp)
 target_compile_features(sh4-oracle PRIVATE cxx_std_20)
 target_link_libraries(sh4-oracle PRIVATE dream::runtime dream::sh4dec)
+
+add_executable(runtime-bridge-test runtime_bridge.cpp)
+target_compile_features(runtime-bridge-test PRIVATE cxx_std_20)
+target_link_libraries(runtime-bridge-test PRIVATE dream::runtime dream::sh4dec ${CMAKE_DL_LIBS})
