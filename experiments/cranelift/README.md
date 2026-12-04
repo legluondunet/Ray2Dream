@@ -1,4 +1,4 @@
-# SH-4 / Cranelift feasibility experiment 13
+# SH-4 / Cranelift feasibility experiment 14
 
 Independent synthetic proof of concept on Windows and Linux x64. No game image, no network at execution, no changes to the existing game engine, no claim of playability.
 
@@ -49,3 +49,7 @@ Prototype 11 passed 61,568 AOT comparisons per OS, including 114/209 recognized 
 ## Prototype 13: arithmetic, carry and multiply registers
 
 Prototype 12 passed 70,912 AOT comparisons per OS and 129/209 forms. Prototype 13 adds 22 forms: ADDC/SUBC/NEGC, ADDV/SUBV, SHAD/SHLD, CMP/STR, five multiply instructions, CLRMAC and eight MACH/MACL register/stack transfers. 79 new blocks add 10,112 differential cases, for 80,512 individual cases plus 512 program cases per OS. Tests include signed and unsigned boundaries, register aliases, negative shifts with zero low bits, and stack transfers. MACH/MACL are now explicit state fields; cache ABI bumped. Expected decoder coverage: 151/209 forms and 54,873/59,001 valid encodings. MAC.W/MAC.L, division step instructions, system registers and interrupts remain open. No original game content or production runtime change.
+
+## Prototype 14: division steps and multiply-accumulate
+
+Prototype 13 passed 81,024 AOT comparisons on Linux (Windows validation was still running when development started). Prototype 14 adds eight instruction forms: DIV0U, DIV0S, DIV1, CLRS, SETS, STC SR, MAC.W and MAC.L. The status register is stored without the separately cached T flag. The division implementation preserves Q/M and uses the existing interpreter truth table; MAC handles register aliasing and signed saturation. Tests include 25 new blocks (3,200 cases), status combinations, boundary operands, memory aliasing, and multi-instruction sequences. Expected coverage is 159/209 forms and 55,916/59,001 encodings. Cache ABI bumped. Full SR writes, bank switching, interrupt scheduling, exact memory fault semantics, and real hardware remain outside the experiment.

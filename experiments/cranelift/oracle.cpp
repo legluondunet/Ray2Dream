@@ -128,14 +128,22 @@ int main(int argc,char** argv) {
         for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(word|(n<<8))});
     blocks.push_back({0x312d,0x030a,0x041a,0x0028});
     blocks.push_back({0x4f02,0x4f16,0x031a});
-    // 550 existing + 79 arithmetic blocks, 128 contexts per block.
+    const size_t division_blocks=blocks.size();
+    for(uint16_t word:{0x2007,0x3004,0x000f,0x400f})
+        for(uint16_t pair:{0x0120,0x0110,0x0f00,0x00f0})blocks.push_back({uint16_t(word|pair)});
+    blocks.push_back({0x0019});blocks.push_back({0x0048});blocks.push_back({0x0058});
+    for(uint16_t n:{0,7,15})blocks.push_back({uint16_t(0x0002|(n<<8))});
+    blocks.push_back({0x0019,0x3124,0x4124,0x3124,0x0302});
+    blocks.push_back({0x2127,0x3124,0x3124,0x0302});
+    blocks.push_back({0x0058,0x012f,0x030a,0x041a,0x0048});
+    // 629 existing + 25 division/MAC blocks, 128 contexts per block.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
         for(float v:c.fr)dst<<' '<<std::bit_cast<uint32_t>(v);
         dst<<' '<<c.fpul<<' '<<c.fpscr;
         for(float v:c.xf)dst<<' '<<std::bit_cast<uint32_t>(v);
-        dst<<' '<<c.gbr<<' '<<c.mach<<' '<<c.macl;
+        dst<<' '<<c.gbr<<' '<<c.mach<<' '<<c.macl<<' '<<(c.sr&~sh4::SR_T);
     };
     size_t count=0;
     for(size_t block=0;block<blocks.size();++block) {
@@ -280,7 +288,7 @@ int main(int argc,char** argv) {
                 else if(kind==0x4026||kind==0x4017||kind==0x4056)
                     c.r[n]=data_base+4*(trial%16);
             }
-            if(block>=arithmetic_blocks){
+            if(block>=arithmetic_blocks && block<division_blocks){
                 c.mach=random();c.macl=random();
                 const uint16_t w=words[0],kind=w&0xf0ff,low=w&0xf00f;
                 const unsigned n=(w>>8)&15,m=(w>>4)&15;
@@ -296,6 +304,37 @@ int main(int argc,char** argv) {
                     kind!=0x000a&&kind!=0x001a&&kind!=0x400a&&kind!=0x401a&&trial<64){
                     c.r[n]=edges[trial/8];c.r[m]=edges[trial%8];
                     c.t=(trial/4)&1;c.sr=c.t;
+                }
+            }
+            if(block>=division_blocks){
+                c.sr=(trial&1)|((trial&2)?sh4::SR_S:0)|((trial&4)?sh4::SR_Q:0)|((trial&8)?sh4::SR_M:0)|0x40000000u;
+                c.t=trial&1;
+                c.mach=random()&0x3fffffffu;c.macl=random();
+                const uint16_t w=words[0],low=w&0xf00f;
+                const unsigned n=(w>>8)&15,m=(w>>4)&15;
+                if(low==0x000f||low==0x400f||words.size()==5&&words[0]==0x0058){
+                    unsigned dn=n,dm=m;
+                    if(words.size()>1){dn=1;dm=2;}
+                    c.r[dn]=data_base+8*(trial%7);
+                    if(dn!=dm)c.r[dm]=data_base+56-8*(trial%7);
+                    // Saturation paths include signed limits. Non-saturation starts far from int64 overflow.
+                    if(c.sr&sh4::SR_S){
+                        c.mach=trial&16?0x00007fffu:0xffff8000u;
+                        c.macl=trial&16?0xffffffffu:0;
+                        if(low==0x400f)c.macl=trial&16?0x7fffffffu:0x80000000u;
+                    }
+                    if(trial<64){
+                        uint32_t va=trial&16?0x7fff7fffu:0x80008000u;
+                        uint32_t vb=0x7fff7fffu;
+                        const unsigned width=low==0x400f?2:4;
+                        auto write=[&](uint32_t addr,uint32_t val){
+                            if(width==2)mem.write16(addr,uint16_t(val));else mem.write32(addr,val);
+                        };
+                        write(c.r[dn],va);write(dn==dm?c.r[dn]+width:c.r[dm],vb);
+                        for(unsigned k=0;k<ram.size();++k)ram[k]=mem.read8(data_base+k);
+                    }
+                }else if(low==0x2007||low==0x3004){
+                    if(trial<64){c.r[n]=edges[trial/8];c.r[m]=edges[trial%8];}
                 }
             }
             auto before=c;
@@ -325,7 +364,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=629*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=654*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);

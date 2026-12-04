@@ -7,14 +7,15 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const STATE_WORDS:usize=56;
-type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR, MACH, MACL.
+const STATE_WORDS:usize=57;
+type State = [u32; STATE_WORDS]; // R0..R15, T, PC, PR, FR0..15, FPUL, FPSCR, XF0..15, GBR, MACH, MACL, SR (without cached T).
 const T:usize=16;
 const PC:usize=17;
 const PR:usize=18;
 const GBR:usize=53;
 const MACH:usize=54;
 const MACL:usize=55;
+const SR:usize=56;
 const RAM_BASE:u32=0x8c020000;
 const RAM_SIZE:usize=64;
 type Ram=[u8;RAM_SIZE];
@@ -52,7 +53,7 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32) }
 #[derive(Clone,Copy,Debug)]
 enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
@@ -76,7 +77,7 @@ fn decode(w: u16) -> Result<Op,String> {
         0xca00=>return Ok(XorI),0xcb00=>return Ok(OrI),_=>{}
     }
     let op = match w {
-        0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT, 0x0028=>ClrMac,
+        0x0009 => Nop, 0x0008 => ClrT, 0x0018 => SetT, 0x0028=>ClrMac,0x0019=>DivInit(false),0x0048=>SetS(false),0x0058=>SetS(true),
         _ => match w & 0xf000 {
             0xe000 => MovI, 0x7000 => AddI,
             0x9000=>PcLoad(2),0xd000=>PcLoad(4),
@@ -89,6 +90,8 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x000c=>AddrMem(1,true,AddressMode::IndexedR0),
                 0x000d=>AddrMem(2,true,AddressMode::IndexedR0),
                 0x000e=>AddrMem(4,true,AddressMode::IndexedR0),
+                0x2007=>DivInit(true),0x3004=>DivStep,
+                0x000f=>Mac(4),0x400f=>Mac(2),
                 0x300e=>Carry(0),0x300a=>Carry(1),0x600a=>Carry(2),
                 0x300f=>Overflow(false),0x300b=>Overflow(true),
                 0x400c=>VariableShift(true),0x400d=>VariableShift(false),
@@ -107,7 +110,7 @@ fn decode(w: u16) -> Result<Op,String> {
                 0x2000 => Store(1,false), 0x2001 => Store(2,false), 0x2002 => Store(4,false),
                 0x2004 => Store(1,true), 0x2005 => Store(2,true), 0x2006 => Store(4,true),
                 _ => match w & 0xf0ff {
-                    0x0012=>StcGbr,0x401e=>LdcGbr,
+                    0x0002=>StcSr,0x0012=>StcGbr,0x401e=>LdcGbr,
                     0x000a=>Special(MACH,false,false),0x400a=>Special(MACH,true,false),
                     0x001a=>Special(MACL,false,false),0x401a=>Special(MACL,true,false),
                     0x4002=>Special(MACH,false,true),0x4006=>Special(MACH,true,true),
@@ -318,6 +321,121 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
                 let insert=if left{incoming}else{b.ins().ishl_imm(incoming,31)};
                 put(&mut b,p,T,outgoing);
                 b.ins().bor(shifted,insert)
+            }
+            StcSr=>{
+                let sr=get(&mut b,p,SR);
+                let t=get(&mut b,p,T);
+                b.ins().bor(sr,t)
+            }
+            SetS(set)=>{
+                let sr=get(&mut b,p,SR);
+                let sr=if set{b.ins().bor_imm(sr,2)}else{b.ins().band_imm(sr,-3)};
+                put(&mut b,p,SR,sr);continue;
+            }
+            DivInit(signed)=>{
+                let sr=get(&mut b,p,SR);
+                let cleared=b.ins().band_imm(sr,!0x300i64);
+                if signed{
+                    let q=b.ins().ushr_imm(a,31);
+                    let mm=b.ins().ushr_imm(x,31);
+                    let qbit=b.ins().ishl_imm(q,8);
+                    let mbit=b.ins().ishl_imm(mm,9);
+                    let qm=b.ins().bor(qbit,mbit);
+                    let sr=b.ins().bor(cleared,qm);
+                    let t=b.ins().bxor(q,mm);
+                    put(&mut b,p,SR,sr);put(&mut b,p,T,t);
+                }else{
+                    let zero=b.ins().iconst(types::I32,0);
+                    put(&mut b,p,SR,cleared);put(&mut b,p,T,zero);
+                }
+                continue;
+            }
+            DivStep=>{
+                let sr=get(&mut b,p,SR);
+                let old_q=b.ins().ushr_imm(sr,8);
+                let old_q=b.ins().band_imm(old_q,1);
+                let mm=b.ins().ushr_imm(sr,9);
+                let mm=b.ins().band_imm(mm,1);
+                let q=b.ins().ushr_imm(a,31);
+                let t=get(&mut b,p,T);
+                let shifted=b.ins().ishl_imm(a,1);
+                let tmp=b.ins().bor(shifted,t);
+                let same=b.ins().icmp(IntCC::Equal,old_q,mm);
+                let sub=b.ins().isub(tmp,x);
+                let add=b.ins().iadd(tmp,x);
+                let borrow=b.ins().icmp(IntCC::UnsignedGreaterThan,sub,tmp);
+                let carry=b.ins().icmp(IntCC::UnsignedLessThan,add,tmp);
+                let result=b.ins().select(same,sub,add);
+                let flag=b.ins().select(same,borrow,carry);
+                let flag=b.ins().uextend(types::I32,flag);
+                // Oracle truth table: new Q = carry/borrow XOR shifted-out sign XOR M.
+                let q=b.ins().bxor(q,flag);
+                let q=b.ins().bxor(q,mm);
+                let new_t=b.ins().icmp(IntCC::Equal,q,mm);
+                let new_t=b.ins().uextend(types::I32,new_t);
+                let sr=b.ins().band_imm(sr,!0x100i64);
+                let qbit=b.ins().ishl_imm(q,8);
+                let sr=b.ins().bor(sr,qbit);
+                put(&mut b,p,SR,sr);put(&mut b,p,T,new_t);
+                result
+            }
+            Mac(width)=>{
+                let w=b.ins().iconst(types::I32,width as i64);
+                let call=b.ins().call_indirect(rd,read_ptr,&[p,a,w]);
+                let av=b.inst_results(call)[0];
+                check_fault(&mut b,p,fault_exit);
+                let next=b.ins().iadd_imm(a,width as i64);
+                put(&mut b,p,n,next);
+                // The second read observes the first increment if Rn==Rm.
+                let addr=if n==m{next}else{x};
+                let call=b.ins().call_indirect(rd,read_ptr,&[p,addr,w]);
+                let bv=b.inst_results(call)[0];
+                check_fault(&mut b,p,fault_exit);
+                let next=b.ins().iadd_imm(addr,width as i64);
+                put(&mut b,p,m,next);
+                let av=if width==2{let v=b.ins().ireduce(types::I16,av);b.ins().sextend(types::I64,v)}else{b.ins().sextend(types::I64,av)};
+                let bv=if width==2{let v=b.ins().ireduce(types::I16,bv);b.ins().sextend(types::I64,v)}else{b.ins().sextend(types::I64,bv)};
+                let prod=b.ins().imul(av,bv);
+                let hi=get(&mut b,p,MACH);let lo=get(&mut b,p,MACL);
+                let hi64=b.ins().uextend(types::I64,hi);
+                let hi64=b.ins().ishl_imm(hi64,32);
+                let lo64=b.ins().uextend(types::I64,lo);
+                let acc=b.ins().bor(hi64,lo64);
+                let normal=b.ins().iadd(acc,prod);
+                let sr=get(&mut b,p,SR);
+                let s=b.ins().band_imm(sr,2);
+                let saturate=b.ins().icmp_imm(IntCC::NotEqual,s,0);
+                let (sat_hi,sat_lo)=if width==4{
+                    let acc=b.ins().ishl_imm(acc,16);
+                    let acc=b.ins().sshr_imm(acc,16);
+                    let sum=b.ins().iadd(acc,prod);
+                    let min=b.ins().iconst(types::I64,-(1i64<<47));
+                    let max=b.ins().iconst(types::I64,(1i64<<47)-1);
+                    let below=b.ins().icmp(IntCC::SignedLessThan,sum,min);
+                    let above=b.ins().icmp(IntCC::SignedGreaterThan,sum,max);
+                    let clamped=b.ins().select(below,min,sum);
+                    let clamped=b.ins().select(above,max,clamped);
+                    let high=b.ins().ushr_imm(clamped,32);
+                    (b.ins().ireduce(types::I32,high),b.ins().ireduce(types::I32,clamped))
+                }else{
+                    let acc=b.ins().sextend(types::I64,lo);
+                    let sum=b.ins().iadd(acc,prod);
+                    let min=b.ins().iconst(types::I64,i32::MIN as i64);
+                    let max=b.ins().iconst(types::I64,i32::MAX as i64);
+                    let below=b.ins().icmp(IntCC::SignedLessThan,sum,min);
+                    let above=b.ins().icmp(IntCC::SignedGreaterThan,sum,max);
+                    let clamped=b.ins().select(below,min,sum);
+                    let clamped=b.ins().select(above,max,clamped);
+                    let overflow=b.ins().bor(below,above);
+                    let overflow=b.ins().uextend(types::I32,overflow);
+                    (b.ins().bor(hi,overflow),b.ins().ireduce(types::I32,clamped))
+                };
+                let normal_hi=b.ins().ushr_imm(normal,32);
+                let normal_hi=b.ins().ireduce(types::I32,normal_hi);
+                let normal_lo=b.ins().ireduce(types::I32,normal);
+                let hi=b.ins().select(saturate,sat_hi,normal_hi);
+                let lo=b.ins().select(saturate,sat_lo,normal_lo);
+                put(&mut b,p,MACH,hi);put(&mut b,p,MACL,lo);continue;
             }
             Carry(kind)=>{
                 let t=get(&mut b,p,T);
@@ -705,8 +823,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(151,0,54873,59001,209){
-        return Err("unexpected prototype 13 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(159,0,55916,59001,209){
+        return Err("unexpected prototype 14 coverage; review decoder changes".into());
     }
     Ok(())
 }
