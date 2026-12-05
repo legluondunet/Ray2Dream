@@ -49,6 +49,7 @@ unsafe extern "C" fn ram_read(p:*mut Machine,addr:u32,width:u32)->u32{
 }
 unsafe extern "C" fn ram_write(p:*mut Machine,addr:u32,width:u32,val:u32){
     let m=unsafe{&mut *p};
+    if width==0{m.fault=3;return;}
     let Some(o)=ram_offset(addr,width) else{m.fault=1;return;};
     m.ram[o..o+width as usize].copy_from_slice(&val.to_le_bytes()[..width as usize]);
 }
@@ -483,15 +484,16 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
             CacheHint=>continue, // The reference runtime models OCBI/OCBP/OCBWB as no-ops.
             Pref=>{
                 // PREF in the SH-4 store queue window has device effects.
-                // Do not silently drop it until the real bus is wired.
+                // Width zero denotes a store-queue flush service.
                 let region=b.ins().band_imm(a,0xfc000000u32 as i32 as i64);
                 let is_sq=b.ins().icmp_imm(IntCC::Equal,region,0xe0000000u32 as i32 as i64);
                 let unsupported=b.create_block();let next=b.create_block();
                 b.ins().brif(is_sq,unsupported,&[],next,&[]);
                 b.switch_to_block(unsupported);b.seal_block(unsupported);
-                let code=b.ins().iconst(types::I32,3);
-                b.ins().store(MemFlags::new(),code,p,std::mem::offset_of!(Machine,fault) as i32);
-                b.ins().jump(fault_exit,&[]);
+                let zero=b.ins().iconst(types::I32,0);
+                b.ins().call_indirect(wr,write_ptr,&[p,a,zero,zero]);
+                check_fault(&mut b,p,fault_exit);
+                b.ins().jump(next,&[]);
                 b.switch_to_block(next);b.seal_block(next);
                 continue;
             }

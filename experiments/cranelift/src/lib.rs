@@ -5,7 +5,7 @@ include!("main.rs");
 use std::ffi::c_void;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 #[no_mangle]
-pub extern "C" fn ray2dream_bridge_abi()->u32{1}
+pub extern "C" fn ray2dream_bridge_abi()->u32{2}
 #[no_mangle]
 pub extern "C" fn ray2dream_bridge_state_size()->usize{std::mem::size_of::<Machine>()}
 #[no_mangle]

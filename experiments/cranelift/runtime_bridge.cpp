@@ -63,7 +63,7 @@ struct Api {
         compile=symbol<decltype(compile)>("ray2dream_bridge_compile");
         execute=symbol<decltype(execute)>("ray2dream_bridge_execute");
         free_code=symbol<decltype(free_code)>("ray2dream_bridge_free");
-        if(abi()!=1||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
+        if(abi()!=2||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
     }
     ~Api(){
 #ifdef _WIN32
@@ -96,6 +96,7 @@ static void write_bus(NativeState* s,uint32_t addr,uint32_t width,uint32_t val) 
         case 1:bus.write8(addr,uint8_t(val));break;
         case 2:bus.write16(addr,uint16_t(val));break;
         case 4:bus.write32(addr,val);break;
+        case 0:if((addr&0xfc000000u)!=0xe0000000u){s->fault=1;return;}bus.sq_flush(addr);break;
         default:s->fault=1;return;
         }
         if(bus.faults().total()!=faults)s->fault=1;
@@ -124,6 +125,39 @@ struct Device final:mem::MmioHandler{
         require(width==4,"MMIO write width");++writes;value=v;
     }
 };
+static void test_store_queue(Api& api){
+    constexpr uint16_t words[]={0x0183,0x0009};
+    constexpr uint32_t pc=0x8c010000;
+    void* code=api.compile(words,2);require(code,"PREF compile");
+    mem::DcMemory ref,bus;
+    for(unsigned q=0;q<2;++q){
+        ref.set_qacr(q,12);bus.set_qacr(q,12);
+        for(unsigned trial=0;trial<32;++trial){
+            const uint32_t addr=0xe0020000+q*32+trial*64;
+            const uint32_t dest=0x8c020000+q*32+trial*64;
+            for(unsigned i=0;i<8;++i){
+                const uint32_t val=0x12340000u+q*0x10000u+trial*8+i;
+                ref.sq_write32(addr+4*i,val);bus.sq_write32(addr+4*i,val);
+            }
+            sh4::Ctx ctx{};ctx.pc=pc;ctx.r[1]=addr;ctx.next_event=std::numeric_limits<uint64_t>::max();
+            ref.write16(pc,words[0]);ref.write16(pc+2,words[1]);
+            Frame f{pack(ctx),&bus};
+            devinterp::Options opts;opts.call_translated=false;opts.max_instructions=2;
+            devinterp::Stats stats;
+            require(devinterp::run(ctx,ref,pc+0x100,opts,&stats)==devinterp::Stop::StepLimit,"PREF reference");
+            require(api.execute(code,&f.state,read_bus,write_bus)==0,"PREF native");
+            auto expected=pack(ctx);
+            for(unsigned i=0;i<71;++i)require(f.state.regs[i]==expected.regs[i],"PREF state");
+            require(f.state.cycles==expected.cycles,"PREF cycles");
+            for(unsigned i=0;i<8;++i)require(bus.read32(dest+4*i)==ref.read32(dest+4*i)&&
+                 bus.read32(dest+4*i)==0x12340000u+q*0x10000u+trial*8+i,"PREF burst mismatch");
+        }
+    }
+    require(bus.faults().total()==0&&ref.faults().total()==0,"store queue bus fault");
+    api.free_code(code);
+    std::cout<<"PASS: 64 AOT store-queue flush comparisons (both queues, 32-byte RAM bursts)\n";
+}
+
 int main(int argc,char** argv){
     try{
         require(argc==2,"usage: runtime-bridge-test <shared-library>");
@@ -173,6 +207,7 @@ int main(int argc,char** argv){
         require(api.compile(&invalid,1)==nullptr,"invalid opcode accepted");
         std::cout<<"PASS: "<<count<<" AOT comparisons on DcMemory (RAM aliases, VRAM, ARAM, MMIO); one compiled block reused\n";
         std::cout<<"PASS: MMIO callback exception contained and invalid opcode rejected\n";
+        test_store_queue(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
