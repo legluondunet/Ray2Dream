@@ -663,8 +663,9 @@ static void test_boot_metadata(Api& api){
     prepare_boot_plan(plan,sys,image,config);
     require(plan.compilations()==2&&sys.memory.read32(reloc)==original_ram,
         "relocation copied or compiled prematurely");
-    auto result=plan.run(sys,sys.ctx.pr,8,2,&bios);
-    require(result.stop==MultiPlan::Stop::ReachedEnd&&sys.ctx.r[0]==3,"boot metadata entry");
+    auto result=run_boot_probe(plan,sys,bios,sys.ctx.pr,8,2);
+    require(!result.redirected&&result.dispatch.stop==MultiPlan::Stop::ReachedEnd&&
+        sys.ctx.r[0]==3&&!sys.native_exception_handler,"boot metadata entry/handler lifetime");
     for(unsigned kind=0;kind<6;++kind){
         auto bad=cfg;
         switch(kind){
@@ -689,13 +690,17 @@ int main(int argc,char** argv){
         Api api(nullptr);
         if(argc==3&&std::string_view(argv[1])=="--inspect-chd")
             return inspect_original(api,argv[2]);
-        require(argc==1,"usage: runtime-bridge-static-test [--inspect-chd FILE]");
+        if(argc==3&&std::string_view(argv[1])=="--probe-boot")
+            return probe_original_boot(api,argv[2]);
+        require(argc==1,"usage: runtime-bridge-static-test [--inspect-chd FILE | --probe-boot FILE]");
         std::cout<<"Static Rust backend: no shared bridge library required\n";
 #else
         require(argc==2||argc==4,"usage: runtime-bridge-test <shared-library> [--inspect-chd FILE]");
         Api api(argv[1]);
         if(argc==4&&std::string_view(argv[2])=="--inspect-chd")
             return inspect_original(api,argv[3]);
+        if(argc==4&&std::string_view(argv[2])=="--probe-boot")
+            return probe_original_boot(api,argv[3]);
         require(argc==2,"unknown test argument");
 #endif
         mem::DcMemory oracle,bus;

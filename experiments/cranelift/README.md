@@ -143,3 +143,7 @@ Prototype 36 also tests IRQ entry at the separate canonical vector RAM address 0
 ## Prototype 37: reuse verified edition metadata
 
 Validates the existing per-edition link/load addresses, extra discovery seeds, and relocation source/destination ranges. Main seeds are normalized to the loaded RAM address space; relocation ranges are registered but never copied or compiled before the guest reaches them. Read-only CHD inspection now uses the known extra seeds and reports the number of deferred relocation ranges. A synthetic fixture checks the mapping, lazy relocation policy, and six invalid metadata cases. The actual disc has not been tested in CI; this is not yet a full game boot or renderer integration.
+
+## Prototype 38: bounded original-disc boot diagnostic
+
+Adds local `--probe-boot FILE` to the experimental fixture. It accepts only the existing verified original CHD editions, attaches the disc to the current BIOS HLE, initializes the Katana state and registered RAM ranges, and runs a bounded native boot slice. The diagnostic reports the stop reason, PC/PR, cycles, compiled blocks, memory faults and interrupts without saving game bytes. Nonlocal returns are reported rather than silently retried; exception callbacks are scoped and removed on exit. The synthetic metadata test now exercises the same callback lifetime. This is intentionally headless with incomplete device mapping, not a playable release. Real-disc execution is not exercised by CI and the combined binary is not distributed pending licensing review.
