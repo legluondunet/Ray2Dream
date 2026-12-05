@@ -2,6 +2,7 @@ name: Ray2Dream public Windows and Linux
 on:
   workflow_dispatch:
   push:
+    branches-ignore: [experiment/cranelift]
     paths:
       - 'native/**'
 permissions:

@@ -25,6 +25,9 @@ public:
     // Explicitly opt in to incremental discovery on a missing PC, inside the original image only.
     // Never retry a block that executed and faulted, or one whose signature changed.
     Result run_resolving(System& sys,uint32_t end,size_t budget,size_t extension_budget,hle::Bios* bios=nullptr);
+    // Called by System after it creates an exception frame. Returns only on RTE.
+    // NonLocalReturn deliberately propagates to the outer guest loop.
+    void run_exception(System& sys,size_t budget,size_t extension_budget,hle::Bios* bios=nullptr);
     size_t extensions()const noexcept{return extensions_;}
     size_t compilations()const noexcept{return compilations_;}
     size_t size()const noexcept{return entries_.size();}

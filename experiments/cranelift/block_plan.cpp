@@ -155,4 +155,12 @@ BlockPlan::Result BlockPlan::run_resolving(System& sys,uint32_t end,size_t budge
         if(!entries_.count(pc))return {Stop::DiscoveryRejected,done,0,services};
     }
 }
+void BlockPlan::run_exception(System& sys,size_t budget,size_t extension_budget,hle::Bios* bios){
+    if(!sys.in_exception_frame()||sys.advancing_for_device)
+        throw std::runtime_error("native exception dispatcher outside a safe exception boundary");
+    const auto result=run_resolving(sys,0xffffffffu,budget,extension_budget,bios);
+    if(result.stop!=Stop::ExceptionReturn)
+        throw std::runtime_error("native exception handler did not complete RTE: PC "+
+            std::to_string(sys.ctx.pc)+", stop "+std::to_string(static_cast<int>(result.stop)));
+}
 }

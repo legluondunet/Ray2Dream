@@ -103,6 +103,9 @@ void System::enter_exception(sh4::Ctx& c, ::dream::Memory& m, std::uint32_t vect
         devinterp::run(c, m, 0, iopt, nullptr);  // the handler's RTE ends the run
     } else
 #endif
+    if (native_exception_handler)
+        native_exception_handler(c, m);
+    else
         sh4::call_indirect(c, m, handler);  // returns after the handler's RTE
 }
 

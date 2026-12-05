@@ -456,6 +456,58 @@ static void test_bios_dispatch(Api& api){
     std::cout<<"PASS: explicit BIOS HLE dispatch, guest PR, service budget and interpreter comparison\n";
 }
 
+static void test_discovered_irq(Api& api){
+    constexpr uint32_t pc=0x8c010000,handler=pc+0x40,alternate=pc+0x20,end=pc+0x200,mmio=0x005f7000;
+    for(unsigned trial=0;trial<8;++trial){
+        const bool switching=trial>=4;
+        System sys;sys.install();Ack ack(sys);sys.memory.map_mmio(mmio,mmio+4,&ack);
+        for(unsigned offset=0;offset<0x50;offset+=2)sys.memory.write16(pc+offset,0xffff);
+        // ADD #1; BF to second block; NOP; ADD #2; BRA end; NOP.
+        const uint16_t main_words[]={0x7001,0x8b00,0x0009,0x7002,0xa0fa,0x0009};
+        for(size_t i=0;i<std::size(main_words);++i)sys.memory.write16(pc+2*i,main_words[i]);
+        sys.memory.write16(alternate,0x7009);sys.memory.write16(alternate+2,0xa0ed);
+        sys.memory.write16(alternate+4,0x0009);
+        sys.memory.write16(handler,0x2122);
+        unsigned rte_offset=2;
+        if(switching){sys.memory.write16(handler+2,0x434e);rte_offset=4;}
+        sys.memory.write16(handler+rte_offset,0x002b);
+        sys.memory.write16(handler+rte_offset+2,0x0009);
+        auto& c=sys.ctx;c.pc=pc;c.vbr=handler-0x600;c.r[0]=trial;
+        c.r[15]=0x8c0ff000;c.r_bank[1]=mmio;c.r_bank[2]=1;c.r_bank[3]=alternate;
+        c.sr=sh4::SR_MD;c.next_event=3;
+        auto id=sys.sched.add("discovered-native-irq",[&](uint64_t,uint64_t){
+            sys.intc.set_pending(sh4::Irq::Irl9,true);
+        });
+        sys.sched.request(id,3);
+        BlockPlan plan(api);
+        plan.discover_and_prepare(sys,pc,0x50/2,{pc},128);
+        require(plan.size()==3,"IRQ initial main plan");
+        unsigned handler_calls=0;
+        sys.native_exception_handler=[&](sh4::Ctx& state,Memory& memory){
+            require(&state==&sys.ctx&&&memory==&sys.memory&&state.pc==handler,"IRQ callback context");
+            ++handler_calls;
+            plan.run_exception(sys,16,2);
+        };
+        bool redirected=false;
+        try{
+            auto r=plan.run_resolving(sys,end,16,2);
+            require(!switching&&r.stop==BlockPlan::Stop::ReachedEnd,"native IRQ main completion");
+        }catch(const sh4::NonLocalReturn& n){
+            require(switching&&n.pc==alternate,"native IRQ nonlocal destination");
+            redirected=true;c.pc=n.pc;
+            auto r=plan.run_resolving(sys,end,16,2);
+            require(r.stop==BlockPlan::Stop::ReachedEnd,"native IRQ alternate completion");
+        }
+        require(redirected==switching&&handler_calls==1&&ack.count==1&&
+            sys.interrupts_delivered==1&&sys.nesting==0&&sys.frame_pcs.empty(),"IRQ frame bookkeeping");
+        require(c.pc==end&&c.r[0]==trial+(switching?10:3)&&c.sr==sh4::SR_MD,
+            "discovered IRQ resume state");
+        require(plan.extensions()==(switching?2u:1u),"IRQ discovery count");
+        sys.native_exception_handler={};
+    }
+    std::cout<<"PASS: dynamically discovered native IRQ handlers, RTE and nonlocal task-switch resume\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -522,6 +574,7 @@ int main(int argc,char** argv){
         test_discovery_bridge(api);
         test_indirect_discovery(api);
         test_bios_dispatch(api);
+        test_discovered_irq(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

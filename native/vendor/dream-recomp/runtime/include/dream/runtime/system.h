@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -61,6 +62,10 @@ public:
     pvr::Spg spg;
     sh4::Ctx ctx{};
     std::function<bool()> checkpoint; // true: restored guest context; discard native frames
+    // Optional native backend for exception vectors. Empty preserves existing dispatch.
+    // Called after the guest frame is established, outside the compiled native block.
+    // Must run to RTE or propagate a non-local return; never silently retry a handler.
+    std::function<void(sh4::Ctx&, ::dream::Memory&)> native_exception_handler;
 
     // Diagnostics
     std::uint64_t interrupts_delivered = 0, traps_taken = 0;
