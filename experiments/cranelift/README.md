@@ -137,3 +137,5 @@ The existing edition-aware CHD reader is linked into the experimental fixture. L
 ## Prototype 36: explicit multi-range dispatch for relocated code
 
 Adds a dispatcher over disjoint, bounded guest RAM regions. A secondary range is discovered lazily only when reached after the guest has populated it; the original compiled plan remains available. A shared block/service/discovery budget bounds transfers across regions. Tests copy a synthetic routine into the exception-vector RAM area using native guest stores, call it, return to the original range and compare against the interpreter; an unchanged routine is reused on the next run. Changed code stops explicitly, rather than retrying. This prepares the known Rayman 2 relocation regions, but does not yet configure them from the real edition metadata or run the game. Main remains unchanged.
+
+Prototype 36 also tests IRQ entry at the separate canonical vector RAM address 0x8C000600, including RTE and nonlocal task-switch resume across independently discovered ranges.

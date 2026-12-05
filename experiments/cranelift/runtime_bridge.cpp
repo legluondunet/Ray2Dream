@@ -587,6 +587,58 @@ static void test_relocated_code(Api& api){
     std::cout<<"PASS: guest-written relocated code, multi-range dispatch, shared budget and native code reuse\n";
 }
 
+static void test_relocated_irq(Api& api){
+    constexpr uint32_t pc=0x8c010000,handler=0x8c000600,alternate=pc+0x20,end=pc+0x200,mmio=0x005f7000;
+    for(unsigned trial=0;trial<8;++trial){
+        const bool switching=trial>=4;
+        System sys;sys.install();Ack ack(sys);sys.memory.map_mmio(mmio,mmio+4,&ack);
+        for(unsigned offset=0;offset<0x40;offset+=2)sys.memory.write16(pc+offset,0xffff);
+        const uint16_t main_words[]={0x7001,0x8b00,0x0009,0x7002,0xa0fa,0x0009};
+        for(size_t i=0;i<std::size(main_words);++i)sys.memory.write16(pc+2*i,main_words[i]);
+        sys.memory.write16(alternate,0x7009);sys.memory.write16(alternate+2,0xa0ed);
+        sys.memory.write16(alternate+4,0x0009);
+        sys.memory.write16(handler,0x2122);
+        unsigned rte_offset=2;
+        if(switching){sys.memory.write16(handler+2,0x434e);rte_offset=4;}
+        sys.memory.write16(handler+rte_offset,0x002b);
+        sys.memory.write16(handler+rte_offset+2,0x0009);
+        auto& c=sys.ctx;c.pc=pc;c.vbr=0x8c000000;c.r[0]=trial;
+        c.r[15]=0x8c0ff000;c.r_bank[1]=mmio;c.r_bank[2]=1;c.r_bank[3]=alternate;
+        c.sr=sh4::SR_MD;c.next_event=3;
+        auto id=sys.sched.add("relocated-native-irq",[&](uint64_t,uint64_t){
+            sys.intc.set_pending(sh4::Irq::Irl9,true);
+        });
+        sys.sched.request(id,3);
+        MultiPlan plan(api);
+        plan.add_range(pc,0x40/2,128);plan.add_range(handler,8,16);
+        plan.prepare(sys,pc,{pc});
+        require(plan.compilations()==3,"IRQ relocation compiled too early");
+        unsigned handler_calls=0;
+        sys.native_exception_handler=[&](sh4::Ctx& state,Memory& memory){
+            require(&state==&sys.ctx&&&memory==&sys.memory&&state.pc==handler,"relocated IRQ callback context");
+            ++handler_calls;
+            plan.run_exception(sys,16,2);
+        };
+        bool redirected=false;
+        try{
+            auto r=plan.run(sys,end,16,2);
+            require(!switching&&r.stop==MultiPlan::Stop::ReachedEnd,"relocated IRQ main completion");
+        }catch(const sh4::NonLocalReturn& n){
+            require(switching&&n.pc==alternate,"relocated IRQ nonlocal destination");
+            redirected=true;c.pc=n.pc;
+            auto r=plan.run(sys,end,16,2);
+            require(r.stop==MultiPlan::Stop::ReachedEnd,"relocated IRQ alternate completion");
+        }
+        require(redirected==switching&&handler_calls==1&&ack.count==1&&
+            sys.interrupts_delivered==1&&sys.nesting==0&&sys.frame_pcs.empty(),"relocated IRQ frame");
+        require(c.pc==end&&c.r[0]==trial+(switching?10:3)&&c.sr==sh4::SR_MD,
+            "relocated IRQ resume state");
+        require(plan.compilations()==(switching?5u:4u),"relocated IRQ compilation count");
+        sys.native_exception_handler={};
+    }
+    std::cout<<"PASS: native IRQ in separate vector RAM range, RTE and task-switch resume\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -661,6 +713,7 @@ int main(int argc,char** argv){
         test_discovered_irq(api);
         test_boot_image(api);
         test_relocated_code(api);
+        test_relocated_irq(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
