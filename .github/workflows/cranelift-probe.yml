@@ -76,6 +76,46 @@ jobs:
         run: |
           set -euo pipefail
           ./oracle-build/runtime-bridge-test.exe "$(cygpath -w "$PWD/experiments/cranelift/target/release/ray2dream_cranelift_bridge.dll")" | tee -a probe-report.txt
+      - name: Record Rust native link flags and dependency licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable rustc --release --manifest-path experiments/cranelift/Cargo.toml --lib -- --print native-static-libs 2>&1 | tee rust-static-libs.txt
+          python experiments/cranelift/license_inventory.py cargo-metadata.json > dependency-licenses.txt
+          cat dependency-licenses.txt
+          native_libs=$(python -c 'import re; from pathlib import Path; s=Path("rust-static-libs.txt").read_text(); m=re.findall(r"native-static-libs: ([^\r\n]+)",s); assert m,"rustc did not report native libraries"; print(";".join(m[-1].split()))')
+          echo "RUST_NATIVE_LIBS=$native_libs" >> "$GITHUB_ENV"
+      - name: Static Rust backend on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S experiments/cranelift -B oracle-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DRAY2DREAM_BRIDGE_STATIC_LIBRARY="$PWD/experiments/cranelift/target/release/libray2dream_cranelift_bridge.a" \
+            -DRAY2DREAM_BRIDGE_NATIVE_LIBS="$RUST_NATIVE_LIBS"
+          cmake --build oracle-build --target runtime-bridge-static-test --parallel 3
+          isolated=$(mktemp -d)
+          cp oracle-build/runtime-bridge-static-test "$isolated/"
+          ldd "$isolated/runtime-bridge-static-test" | tee static-dependencies.txt
+          if grep -F 'libray2dream_cranelift_bridge' static-dependencies.txt; then exit 1; fi
+          "$isolated/runtime-bridge-static-test" | tee -a probe-report.txt
+          echo 'PASS: static Rust/C++ executable tested without bridge shared library' | tee -a probe-report.txt
+      - name: Static Rust backend on Windows (MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $PWD 'experiments/cranelift/target/release/ray2dream_cranelift_bridge.lib'
+          if (!(Test-Path $archive)) { throw 'Rust static archive missing' }
+          cmake -S experiments/cranelift -B static-build -G 'Visual Studio 17 2022' -A x64 "-DRAY2DREAM_BRIDGE_STATIC_LIBRARY=$archive" "-DRAY2DREAM_BRIDGE_NATIVE_LIBS=$env:RUST_NATIVE_LIBS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build static-build --config Release --target runtime-bridge-static-test --parallel 3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $isolated = Join-Path $env:RUNNER_TEMP 'ray2dream-static-probe'
+          New-Item -ItemType Directory -Force $isolated | Out-Null
+          Copy-Item static-build/Release/runtime-bridge-static-test.exe $isolated
+          & (Join-Path $isolated 'runtime-bridge-static-test.exe') | Tee-Object -FilePath probe-report.txt -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          'PASS: static Rust/C++ executable tested without bridge DLL' | Tee-Object -FilePath probe-report.txt -Append
       - name: Upload experiment results (no combined binary pending license review)
         uses: actions/upload-artifact@v4
         with:
@@ -84,5 +124,8 @@ jobs:
             probe-report.txt
             experiments/cranelift/Cargo.lock
             cargo-metadata.json
+            dependency-licenses.txt
+            rust-static-libs.txt
+            static-dependencies.txt
           retention-days: 3
           if-no-files-found: error

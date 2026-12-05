@@ -13,11 +13,13 @@
 #include "dream/runtime/system.h"
 #include "dream/runtime/sh4/ops.h"
 #include "dream/runtime/fenv.h"
+#ifndef RAY2DREAM_BRIDGE_STATIC
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#endif
 #endif
 using namespace dream;
 struct NativeState {
@@ -37,17 +39,27 @@ static_assert(std::is_standard_layout_v<Frame> && offsetof(Frame,state)==0);
 using Read=uint32_t(*)(NativeState*,uint32_t,uint32_t);
 using Write=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
 using Service=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
+#ifdef RAY2DREAM_BRIDGE_STATIC
+extern "C" uint32_t ray2dream_bridge_abi();
+extern "C" size_t ray2dream_bridge_state_size();
+extern "C" void* ray2dream_bridge_compile(const uint16_t*,size_t);
+extern "C" int ray2dream_bridge_execute(const void*,NativeState*,Read,Write,Service);
+extern "C" void ray2dream_bridge_free(void*);
+#endif
 struct Api {
+#ifndef RAY2DREAM_BRIDGE_STATIC
 #ifdef _WIN32
     HMODULE handle;
 #else
     void* handle;
+#endif
 #endif
     uint32_t(*abi)();
     size_t(*size)();
     void*(*compile)(const uint16_t*,size_t);
     int(*execute)(const void*,NativeState*,Read,Write,Service);
     void(*free_code)(void*);
+    #ifndef RAY2DREAM_BRIDGE_STATIC
     template<class T> T symbol(const char* name){
 #ifdef _WIN32
         auto p=GetProcAddress(handle,name);
@@ -57,7 +69,14 @@ struct Api {
         if(!p)throw std::runtime_error(name);
         return reinterpret_cast<T>(p);
     }
+    #endif
     explicit Api(const char* path){
+#ifdef RAY2DREAM_BRIDGE_STATIC
+        (void)path;
+        abi=&ray2dream_bridge_abi;size=&ray2dream_bridge_state_size;
+        compile=&ray2dream_bridge_compile;execute=&ray2dream_bridge_execute;
+        free_code=&ray2dream_bridge_free;
+#else
 #ifdef _WIN32
         handle=LoadLibraryA(path);
 #else
@@ -69,13 +88,16 @@ struct Api {
         compile=symbol<decltype(compile)>("ray2dream_bridge_compile");
         execute=symbol<decltype(execute)>("ray2dream_bridge_execute");
         free_code=symbol<decltype(free_code)>("ray2dream_bridge_free");
+#endif
         if(abi()!=5||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
     }
     ~Api(){
+#ifndef RAY2DREAM_BRIDGE_STATIC
 #ifdef _WIN32
         FreeLibrary(handle);
 #else
         dlclose(handle);
+#endif
 #endif
     }
 };
@@ -486,8 +508,14 @@ static void test_native_irq(Api& api){
 
 int main(int argc,char** argv){
     try{
+#ifdef RAY2DREAM_BRIDGE_STATIC
+        require(argc==1,"usage: runtime-bridge-static-test");
+        (void)argv;Api api(nullptr);
+        std::cout<<"Static Rust backend: no shared bridge library required\n";
+#else
         require(argc==2,"usage: runtime-bridge-test <shared-library>");
         Api api(argv[1]);
+#endif
         mem::DcMemory oracle,bus;
         Device ref_device,device;
         constexpr uint32_t mmio=0x005f7000;
