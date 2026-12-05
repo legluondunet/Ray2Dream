@@ -2781,12 +2781,26 @@ int main(int argc, char** argv) {
     const char* stop = "returned from the entry function";
     int rc = 0;
     const auto t0 = std::chrono::steady_clock::now();
+#ifdef RAY2DREAM_CRANELIFT
+    struct NativeDiagnostics {
+        size_t prepared=0,generated=0,reused=0,blocks=0,services=0,discoveries=0,slices=0,redirects=0;
+        bool incomplete=false,in_slice=false;
+    } native_diag;
+#endif
     try {
 #ifdef RAY2DREAM_CRANELIFT
         {
             using namespace ray2dream::cranelift;
             Api api(nullptr);
             MultiPlan plan(api,true);
+            // Capture counters before plan/Api destruction, including typed device stops.
+            struct Collect {
+                NativeDiagnostics& d;Api& api;MultiPlan& plan;
+                ~Collect(){
+                    d.prepared=plan.compilations();d.generated=api.pool_compilations();
+                    d.reused=api.pool_hits();d.incomplete|=d.in_slice;
+                }
+            } collect{native_diag,api,plan};
             const BootImage image{cfg.load_address,cfg.entry,bytes.size()/2};
             if(bytes.empty()||(bytes.size()&1u))throw std::runtime_error("invalid boot image size");
             prepare_boot_plan(plan,sys,image,boot_plan_config(cfg,image));
@@ -2795,11 +2809,17 @@ int main(int argc, char** argv) {
             // return, the next slice resumes at the new PC, not the old C++ frame.
             bool returned=false;
             for(unsigned slice=0;slice<256;++slice){
+                ++native_diag.slices;native_diag.in_slice=true;
                 auto result=run_boot_probe(plan,sys,bios,end,4096,64);
+                native_diag.in_slice=false;
                 if(result.redirected){
+                    ++native_diag.redirects;native_diag.incomplete=true;
                     if(result.redirect_pc==end){returned=true;break;}
                     continue;
                 }
+                native_diag.blocks+=result.dispatch.blocks;
+                native_diag.services+=result.dispatch.services;
+                native_diag.discoveries+=result.dispatch.discoveries;
                 if(result.dispatch.stop==MultiPlan::Stop::ReachedEnd){returned=true;break;}
                 if(result.dispatch.stop==MultiPlan::Stop::Budget||
                    result.dispatch.stop==MultiPlan::Stop::DiscoveryLimit)continue;
@@ -3000,8 +3020,26 @@ int main(int argc, char** argv) {
                         static_cast<double>(pcm.size() / 2) / 44100.0);
         }
     }
-    const std::string text = report_text(sys, bios, pvr, stop, host_s, bytes, cfg.link_address,
-                                         maple, pad_ptr, card_ptr, aica, g2, sysblock, dmac);
+    std::string text = report_text(sys, bios, pvr, stop, host_s, bytes, cfg.link_address,
+                                   maple, pad_ptr, card_ptr, aica, g2, sysblock, dmac);
+#ifdef RAY2DREAM_CRANELIFT
+    char native_summary[1024];
+    std::snprintf(native_summary,sizeof native_summary,
+        "\n[Cranelift native diagnostics]\n"
+        "bridge_abi=7 prepared_entries=%zu unique_generated=%zu pool_hits=%zu\n"
+        "completed_slice_blocks=%zu completed_slice_services=%zu completed_slice_discoveries=%zu\n"
+        "slices=%zu nonlocal_returns=%zu incomplete_counts=%u\n"
+        "last_synchronized_pc=%08x pr=%08x cycles=%llu\n"
+        "legacy_interpreter_runs=%llu legacy_interpreted_instructions=%llu\n"
+        "persistent_native_cache=disabled\n",
+        native_diag.prepared,native_diag.generated,native_diag.reused,native_diag.blocks,
+        native_diag.services,native_diag.discoveries,native_diag.slices,native_diag.redirects,
+        unsigned(native_diag.incomplete),sys.ctx.pc,sys.ctx.pr,
+        static_cast<unsigned long long>(sys.ctx.cycles),
+        static_cast<unsigned long long>(sys.interpreter_runs),
+        static_cast<unsigned long long>(sys.interpreted_instructions));
+    text+=native_summary;
+#endif
     std::fputs(text.c_str(), stdout);
     {
         const std::string rel = suggest_relocations(sys, bytes, cfg.link_address, cfg.load_address,
