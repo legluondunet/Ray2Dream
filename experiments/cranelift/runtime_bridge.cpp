@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "bridge_runtime.h"
 #include "block_plan.h"
+#include "boot_probe.h"
+#include <string_view>
 #include "dream/runtime/hle/bios.h"
 #include "dream/runtime/devinterp/interpreter.h"
 
@@ -508,15 +510,48 @@ static void test_discovered_irq(Api& api){
     std::cout<<"PASS: dynamically discovered native IRQ handlers, RTE and nonlocal task-switch resume\n";
 }
 
+static void test_boot_image(Api& api){
+    constexpr uint32_t pc=0x8c010000;
+    constexpr uint16_t words[]={0xe003,0x7002,0x000b,0x0009};
+    std::array<char,sizeof(words)> bytes{};
+    for(size_t i=0;i<std::size(words);++i){
+        bytes[2*i]=char(words[i]&0xff);bytes[2*i+1]=char(words[i]>>8);
+    }
+    System sys;sys.install();hle::Bios bios(sys);
+    for(auto [base,entry]:std::array<std::pair<uint32_t,uint32_t>,4>{{
+        {0x8c000000,0x8c000000},{pc+1,pc+2},{pc,pc+8},{0x8cfffffc,0x8cfffffc}}}){
+        bool rejected=false;
+        try{(void)load_boot_image(sys,bios,bytes,base,entry);}
+        catch(const std::runtime_error&){rejected=true;}
+        require(rejected,"invalid boot image accepted");
+    }
+    const auto image=load_boot_image(sys,bios,bytes,pc,pc);
+    require(image.base==pc&&image.entry==pc&&image.words==4&&sys.ctx.pc==pc&&
+        sys.ctx.pr==0xac00043c&&sys.ctx.fpscr==0x00040001,"Katana boot context");
+    for(size_t i=0;i<std::size(words);++i)
+        require(sys.memory.read16(pc+2*i)==words[i],"boot image bytes");
+    BlockPlan plan(api);
+    plan.discover_and_prepare(sys,image.base,image.words,{image.entry},32);
+    const auto result=plan.run_resolving(sys,sys.ctx.pr,8,2,&bios);
+    require(result.stop==BlockPlan::Stop::ReachedEnd&&result.blocks==1&&
+        sys.ctx.r[0]==5&&plan.compilations()==1,"native boot program");
+    std::cout<<"PASS: synthetic boot image, Katana initial state and native entry/return without external compiler\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
-        require(argc==1,"usage: runtime-bridge-static-test");
-        (void)argv;Api api(nullptr);
+        Api api(nullptr);
+        if(argc==3&&std::string_view(argv[1])=="--inspect-chd")
+            return inspect_original(api,argv[2]);
+        require(argc==1,"usage: runtime-bridge-static-test [--inspect-chd FILE]");
         std::cout<<"Static Rust backend: no shared bridge library required\n";
 #else
-        require(argc==2,"usage: runtime-bridge-test <shared-library>");
+        require(argc==2||argc==4,"usage: runtime-bridge-test <shared-library> [--inspect-chd FILE]");
         Api api(argv[1]);
+        if(argc==4&&std::string_view(argv[2])=="--inspect-chd")
+            return inspect_original(api,argv[3]);
+        require(argc==2,"unknown test argument");
 #endif
         mem::DcMemory oracle,bus;
         Device ref_device,device;
@@ -575,6 +610,7 @@ int main(int argc,char** argv){
         test_indirect_discovery(api);
         test_bios_dispatch(api);
         test_discovered_irq(api);
+        test_boot_image(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
