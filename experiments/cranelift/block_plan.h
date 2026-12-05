@@ -36,7 +36,8 @@ public:
     // Budget counts native blocks plus explicitly enabled BIOS services.
     Result run(System& sys,uint32_t end,size_t budget,hle::Bios* bios=nullptr);
     // Explicitly opt in to incremental discovery on a missing PC, inside the original image only.
-    // Never retry a block that executed and faulted, or one whose signature changed.
+    // Never retry a block that executed and faulted. Lazy mode can rebuild a stale
+    // block only when the signature check failed BEFORE any guest instruction ran.
     Result run_resolving(System& sys,uint32_t end,size_t budget,size_t extension_budget,hle::Bios* bios=nullptr);
     // Called by System after it creates an exception frame. Returns only on RTE.
     // NonLocalReturn deliberately propagates to the outer guest loop.
@@ -46,7 +47,7 @@ public:
     size_t size()const noexcept{return entries_.size();}
 private:
     using Code=std::shared_ptr<void>;
-    struct Entry { std::vector<uint16_t> words; Code code; };
+    struct Entry { std::vector<uint16_t> words; Code code; uint32_t delay_slot=0; };
     Api& api_;
     std::map<uint32_t,Entry> entries_;
     size_t compilations_=0;
@@ -54,7 +55,9 @@ private:
     size_t image_count_=0,discovery_limit_=0,extensions_=0;
     std::vector<uint32_t> seeds_;
     bool lazy_=false;
-    std::set<uint32_t> delay_slots_;
+    std::map<uint32_t,std::set<uint32_t>> delay_owners_;
+    void erase_entry(uint32_t pc);
+    bool known_delay_slot(System& sys,uint32_t pc);
     bool prepare_lazy(System& sys,uint32_t pc);
     static bool snapshot(System& sys,uint32_t pc,size_t count,std::vector<uint16_t>& out,size_t max_count=64);
 };

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include "dream/runtime/hle/bios.h"
 namespace ray2dream::cranelift {
+static bool signature_matches(System& sys,uint32_t pc,const std::vector<uint16_t>& words);
 bool BlockPlan::snapshot(System& sys,uint32_t pc,size_t count,std::vector<uint16_t>& out,size_t max_count){
     constexpr uint32_t base=0x8c000000u;
     if((pc&1u)||pc<base||count==0||count>max_count||count>mem::DcMemory::kRamSize/2)return false;
@@ -23,7 +24,8 @@ bool BlockPlan::prepare(System& sys,uint32_t pc,size_t count){
     if(existing!=entries_.end()&&existing->second.words==words)return true;
     Code code=api_.acquire(words);
     if(!code)return false;
-    entries_.insert_or_assign(pc,Entry{std::move(words),std::move(code)});
+    erase_entry(pc);
+    entries_.emplace(pc,Entry{std::move(words),std::move(code)});
     ++compilations_;
     return true;
 }
@@ -34,8 +36,33 @@ void BlockPlan::configure_lazy(uint32_t base,size_t count){
         throw std::runtime_error("invalid lazy RAM range");
     lazy_=true;image_base_=base;image_count_=count;
 }
+void BlockPlan::erase_entry(uint32_t pc){
+    auto it=entries_.find(pc);
+    if(it==entries_.end())return;
+    if(const auto slot=it->second.delay_slot){
+        auto owners=delay_owners_.find(slot);
+        if(owners!=delay_owners_.end()){
+            owners->second.erase(pc);
+            if(owners->second.empty())delay_owners_.erase(owners);
+        }
+    }
+    entries_.erase(it);
+}
+bool BlockPlan::known_delay_slot(System& sys,uint32_t pc){
+    auto owners=delay_owners_.find(pc);
+    if(owners==delay_owners_.end())return false;
+    // Several overlapping prefixes may end at the same delayed branch.
+    // Invalidate only owners whose RAM signature no longer matches.
+    const std::vector<uint32_t> candidates(owners->second.begin(),owners->second.end());
+    for(uint32_t owner:candidates){
+        const auto it=entries_.find(owner);
+        if(it!=entries_.end()&&!signature_matches(sys,owner,it->second.words))
+            erase_entry(owner);
+    }
+    return delay_owners_.count(pc)!=0;
+}
 bool BlockPlan::prepare_lazy(System& sys,uint32_t pc){
-    if(!lazy_||(pc&1u)||pc<image_base_||delay_slots_.count(pc))return false;
+    if(!lazy_||(pc&1u)||pc<image_base_||known_delay_slot(sys,pc))return false;
     const size_t offset=(pc-image_base_)/2;
     if(offset>=image_count_)return false;
     std::vector<uint16_t> words;
@@ -45,9 +72,15 @@ bool BlockPlan::prepare_lazy(System& sys,uint32_t pc){
     const bool delay=(span&0x10000u)!=0;
     if((span&0xfffe0000u)||!count||count>words.size()||(delay&&count<2))return false;
     const uint32_t slot=pc+uint32_t((count-1)*2);
-    if(delay&&entries_.count(slot))return false;
+    if(delay){
+        auto existing=entries_.find(slot);
+        if(existing!=entries_.end()){
+            if(signature_matches(sys,slot,existing->second.words))return false;
+            erase_entry(slot);
+        }
+    }
     if(!prepare(sys,pc,count))return false;
-    if(delay)delay_slots_.insert(slot);
+    if(delay){entries_.at(pc).delay_slot=slot;delay_owners_[slot].insert(pc);}
     return true;
 }
 std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t base,size_t count,
@@ -149,7 +182,7 @@ BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget,hle::Bio
         auto it=entries_.find(key);
         if(it==entries_.end())return stop(Stop::Missing);
         if(!signature_matches(sys,key,it->second.words)){
-            entries_.erase(it);
+            erase_entry(key);
             return stop(Stop::Changed);
         }
         const int status=execute_live(api_,it->second.code.get(),sys);
@@ -166,7 +199,7 @@ BlockPlan::Result BlockPlan::run_resolving(System& sys,uint32_t end,size_t budge
         done+=result.blocks;result.blocks=done;
         services+=result.services;result.services=services;
         result.discoveries=attempted;
-        if(result.stop!=Stop::Missing)return result;
+        if(result.stop!=Stop::Missing&&!(lazy_&&result.stop==Stop::Changed))return result;
         const auto pc=canonical_ram_pc(sys.ctx.pc);
         if(pc>=hle::Bios::kHookSystem&&pc<=hle::Bios::kHookGd2)return result;
         if(!image_count_||(pc&1u)||pc<image_base_||

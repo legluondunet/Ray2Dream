@@ -845,6 +845,41 @@ static void test_lazy_dispatch(Api& api){
     std::cout<<"PASS: lazy native dispatch, self-modifying next instruction, bounded discovery and delay-slot guard\n";
 }
 
+static void test_lazy_overlay(Api& api){
+    constexpr uint32_t pc=0x8c010000,end=pc+0x100;
+    System sys;sys.install();
+    auto init=[&](uint32_t entry){
+        sys.ctx.pc=entry;sys.ctx.pr=end;sys.ctx.r[0]=0;sys.ctx.cycles=0;
+        sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+    };
+    sys.memory.write16(pc,0xe003);sys.memory.write16(pc+2,0x000b);
+    sys.memory.write16(pc+4,0x0009);sys.memory.write16(pc+6,0x000b);
+    sys.memory.write16(pc+8,0x0009);
+    BlockPlan plan(api);plan.configure_lazy(pc,5);
+    init(pc);
+    auto first=plan.run_resolving(sys,end,8,2);
+    require(first.stop==BlockPlan::Stop::ReachedEnd&&sys.ctx.r[0]==3&&plan.compilations()==1,
+        "initial lazy overlay");
+    init(pc);sys.memory.write16(pc,0xe005);
+    auto limited=plan.run_resolving(sys,end,8,0);
+    require(limited.stop==BlockPlan::Stop::DiscoveryLimit&&limited.blocks==0&&
+        sys.ctx.pc==pc&&sys.ctx.cycles==0,"stale lazy code ran before rebuild");
+    auto next=plan.run_resolving(sys,end,8,1);
+    require(next.stop==BlockPlan::Stop::ReachedEnd&&next.blocks==1&&
+        sys.ctx.r[0]==5&&plan.compilations()==2,"lazy overlay rebuild");
+    init(pc+4);
+    require(plan.run_resolving(sys,end,8,1).stop==BlockPlan::Stop::DiscoveryRejected,
+        "unchanged delay slot accepted");
+    // The branch is overwritten: the old slot is now an ordinary reachable
+    // instruction. Revalidate its former owner before considering the target.
+    sys.memory.write16(pc+2,0x0009);sys.memory.write16(pc+4,0xe007);
+    init(pc+4);
+    auto changed=plan.run_resolving(sys,end,8,1);
+    require(changed.stop==BlockPlan::Stop::ReachedEnd&&sys.ctx.r[0]==7&&
+        plan.compilations()==3,"obsolete delay ownership blocked overlay");
+    std::cout<<"PASS: lazy overlay invalidation before execution, bounded rebuild and stale delay ownership\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -930,6 +965,7 @@ int main(int argc,char** argv){
         test_dispatch_aliases(api);
         test_code_pool(api);
         test_lazy_dispatch(api);
+        test_lazy_overlay(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
