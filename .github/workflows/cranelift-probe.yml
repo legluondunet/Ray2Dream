@@ -106,34 +106,10 @@ jobs:
         run: |
           $archive = Join-Path $PWD 'experiments/cranelift/target/release/ray2dream_cranelift_bridge.lib'
           if (!(Test-Path $archive)) { throw 'Rust static archive missing' }
-          # rustc reports import libraries by name; Cargo knows where its target
-          # crate keeps them, but the external MSVC linker does not.
+          # Resolve Cargo-provided import libraries for the external MSVC linker.
           $metadata = Get-Content cargo-metadata.json -Raw | ConvertFrom-Json
           $nativeLibs = foreach ($lib in ($env:RUST_NATIVE_LIBS -split ';')) {
-            if ($lib -match '^windows\.[0-9.]+\.lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build static-build --config Release --target runtime-bridge-static-test --parallel 3
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $isolated = Join-Path $env:RUNNER_TEMP 'ray2dream-static-probe'
-          New-Item -ItemType Directory -Force $isolated | Out-Null
-          Copy-Item static-build/Release/runtime-bridge-static-test.exe $isolated
-          & (Join-Path $isolated 'runtime-bridge-static-test.exe') | Tee-Object -FilePath probe-report.txt -Append
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          'PASS: static Rust/C++ executable tested without bridge DLL' | Tee-Object -FilePath probe-report.txt -Append
-      - name: Upload experiment results (no combined binary pending license review)
-        uses: actions/upload-artifact@v4
-        with:
-          name: Cranelift-report-${{ matrix.platform }}
-          path: |
-            probe-report.txt
-            experiments/cranelift/Cargo.lock
-            cargo-metadata.json
-            dependency-licenses.txt
-            rust-static-libs.txt
-            static-dependencies.txt
-          retention-days: 3
-          if-no-files-found: error
-) {
+            if ($lib -like 'windows.*.lib') {
               $importFiles = @($metadata.packages | Where-Object { $_.name -eq 'windows_x86_64_msvc' } | ForEach-Object {
                 $crateRoot = Split-Path -Parent $_.manifest_path
                 Get-ChildItem -LiteralPath $crateRoot -Recurse -File -Filter $lib
