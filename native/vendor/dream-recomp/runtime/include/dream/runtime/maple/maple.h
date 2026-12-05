@@ -151,6 +151,8 @@ public:
     // area free and the directory chain allocated, and an empty directory. The layout is in
     // docs/vmu-creation-study.md, where every field was checked against two real cards.
     void format();
+    // Explicit ephemeral diagnostic card; guest writes succeed in memory only.
+    void format_volatile();
 
     std::uint32_t functions() const noexcept override { return kStorage | kLcd | kClock; }
     Reply handle(std::uint8_t command, const std::uint32_t* args, std::size_t nwords,
@@ -163,6 +165,7 @@ public:
 private:
     std::vector<std::uint8_t> flash_ = std::vector<std::uint8_t>(kImageSize, 0);
     std::string path_;
+    bool volatile_card_=false;
 };
 
 class Bus final : public mem::MmioHandler {

@@ -1546,6 +1546,7 @@ int main(int argc, char** argv) {
     // remains bounded unless the caller explicitly requests a larger budget.
     size_t native_slice_limit=0;
     bool native_slice_limit_set=false;
+    bool diagnose_boot=false;
 #endif
     std::string config, report, sample_file, dump;
     std::filesystem::path state_dir="savestates";
@@ -1648,7 +1649,8 @@ int main(int argc, char** argv) {
             }
             if(!n||n>1000000){std::fprintf(stderr,"--native-slices requires 1..1000000\n");return 2;}
             native_slice_limit=n;native_slice_limit_set=true;
-        } else
+        } else if(!std::strcmp(argv[i],"--diagnose-boot")) diagnose_boot=true;
+        else
 #endif
         if (!std::strcmp(argv[i], "--disc") && i+1<argc) original_disc=argv[++i];
         else if (!std::strcmp(argv[i], "--check-disc")) check_disc=true;
@@ -1784,6 +1786,7 @@ int main(int argc, char** argv) {
                       "  --self-test-ta       built-in PowerVR FIFO stop integration test\n"
                       "  --self-test-budget   built-in bounded dispatcher integration test\n"
                       "  --native-slices N    diagnostic limit (1..1000000; headless default 256)\n"
+                      "  --diagnose-boot      headless first-TA test, in-memory VMU, separate log\n"
                       "  --max-frames N / --max-seconds S / --stop-on-ta\n"
                       "  --report FILE  diagnostic report\n"
                       "  --vmu FILE     explicitly choose a memory card\n"
@@ -1823,6 +1826,13 @@ int main(int argc, char** argv) {
     if (direct) window_mode=!direct_headless && !check_disc;
 #ifdef RAY2DREAM_CRANELIFT
     if(synthetic_runtime){window_mode=false;no_audio=true;rtc_seed=1;stop_on_ta=synthetic_ta;}
+    if(diagnose_boot){
+        if(check_disc||!vmu.empty()||no_create_vmu||bindings_file_set){
+            std::fprintf(stderr,"--diagnose-boot cannot use --check-disc, --vmu, --no-create-vmu or --bindings\n");return 2;
+        }
+        window_mode=false;no_audio=true;audio=false;stop_on_ta=true;
+        if(!rtc_seed)rtc_seed=1;
+    }
     if(!native_slice_limit_set&&!window_mode)native_slice_limit=256;
     if(synthetic_budget)native_slice_limit=2;
 #endif
@@ -1898,6 +1908,15 @@ int main(int argc, char** argv) {
             }
             const auto paths=ray2dream::storage_paths(directory);
             state_dir=paths.data/"savestates"/original.region;
+#ifdef RAY2DREAM_CRANELIFT
+            if(diagnose_boot){
+                if(report.empty()){
+                    auto report_dir=paths.config==directory?directory:paths.state;
+                    fs::create_directories(report_dir);
+                    report=(report_dir/"Ray2DreamCraneliftBoot.log").string();
+                }
+            }else{
+#endif
             fs::create_directories(paths.config);fs::create_directories(paths.data/"saves");fs::create_directories(paths.state);
 #ifdef RAY2DREAM_CRANELIFT
             // Do not touch the Test 56 VMU, controller preferences or report by default.
@@ -1908,6 +1927,9 @@ int main(int argc, char** argv) {
             if(vmu.empty())vmu=(paths.data/"saves"/(original.region+".vmu")).string();
             if(!bindings_file_set){bindings_file=((paths.config==directory?paths.state:paths.config)/"controller-bindings.toml").string();bindings_file_set=true;}
             if(report.empty())report=((paths.config==directory?directory:paths.state)/"Ray2Dream.log").string();
+#endif
+#ifdef RAY2DREAM_CRANELIFT
+            }
 #endif
         } catch(const std::exception& e){std::fprintf(stderr,"Ray2Dream: %s\n",e.what());return 2;}
     } else
@@ -2086,6 +2108,27 @@ int main(int argc, char** argv) {
     dream::maple::Controller* pad_ptr = pad.get();
     // A memory card in the controller's first expansion slot, where the hardware puts one.
     dream::maple::MemoryCard* card_ptr = nullptr;
+#ifdef RAY2DREAM_CRANELIFT
+    if(diagnose_boot||synthetic_ta){
+        auto card=std::make_unique<dream::maple::MemoryCard>();
+        card->format_volatile();
+        if(synthetic_ta){
+            using namespace dream::maple;
+            const uint32_t write[]{kStorage,0,0x44332211};
+            Payload reply,readback;
+            if(!card->formatted()||card->handle(kBlockWrite,write,3,reply)!=kDeviceReply||
+               card->handle(kBlockRead,write,2,readback)!=kDataTransfer||
+               readback.bytes().size()!=8+MemoryCard::kBlockSize||
+               readback.bytes()[8]!=0x11||readback.bytes()[11]!=0x44||card->save()){
+                std::fprintf(stderr,"Volatile VMU self-test failed\n");return 1;
+            }
+            std::puts("VOLATILE_VMU=PASS");
+        }
+        card_ptr=card.get();
+        maple.attach_expansion(0,0,std::move(card));
+        std::puts("memory card: volatile formatted VMU (no disk persistence)");
+    } else
+#endif
     if (!vmu.empty()) {
         auto card = std::make_unique<dream::maple::MemoryCard>();
         switch (card->load(vmu)) {
@@ -3079,6 +3122,8 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(sys.interpreter_runs),
         static_cast<unsigned long long>(sys.interpreted_instructions));
     text+=native_summary;
+    text+=std::string("diagnostic_first_ta=")+(diagnose_boot?"1\n":"0\n");
+    text+=std::string("volatile_vmu=")+((diagnose_boot||synthetic_ta)?"1\n":"0\n");
     if(!native_failure.empty())text+="native_failure="+native_failure+"\n";
 #endif
     std::fputs(text.c_str(), stdout);

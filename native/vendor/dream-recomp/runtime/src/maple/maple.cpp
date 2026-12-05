@@ -32,6 +32,7 @@ std::uint8_t trigger_byte(float v) noexcept {
 }
 
 CardStatus MemoryCard::load(const std::string& path) {
+    volatile_card_=false;
     path_.clear();  // adopted only once the file is known to be a card
     std::error_code ec;
     if (!std::filesystem::exists(path, ec))
@@ -66,6 +67,7 @@ bool MemoryCard::save() const {
 }
 
 bool MemoryCard::save_as(const std::string& path) {
+    volatile_card_=false;
     path_ = path;
     return save();
 }
@@ -73,6 +75,12 @@ bool MemoryCard::save_as(const std::string& path) {
 // docs/vmu-creation-study.md has the provenance of every value here: each was read out of two real
 // cards rather than recalled, and a blank card built from this description differs from Flycast's
 // own default image only in leftover junk that image carries.
+void MemoryCard::format_volatile() {
+    path_.clear();
+    volatile_card_=true;
+    format();
+}
+
 void MemoryCard::format() {
     std::fill(flash_.begin(), flash_.end(), std::uint8_t{0});
     std::uint8_t* root = flash_.data() + 255 * kBlockSize;
@@ -219,7 +227,7 @@ Reply MemoryCard::handle(std::uint8_t command, const std::uint32_t* args, std::s
                 return kFileError;
             std::memcpy(flash_.data() + offset, args + 2, length);
             ++block_writes;
-            if (!save())
+            if (!volatile_card_ && !save())
                 return kFileError;
             return kDeviceReply;
         }

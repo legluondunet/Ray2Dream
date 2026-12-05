@@ -117,6 +117,7 @@ jobs:
           grep -F 'persistent_native_cache=disabled' probe-report.txt
           ./oracle-build/ray2dream-cranelift-boot --self-test-ta | tee -a probe-report.txt
           grep -F 'FULL_RUNTIME_TA=PASS' probe-report.txt
+          grep -F 'VOLATILE_VMU=PASS' probe-report.txt
           ./oracle-build/ray2dream-cranelift-boot --self-test-budget | tee -a probe-report.txt
           grep -F 'FULL_RUNTIME_BUDGET=PASS' probe-report.txt
           rc=0
@@ -168,6 +169,7 @@ jobs:
           if (!(Select-String -Quiet -SimpleMatch 'legacy_interpreter_runs=0 legacy_interpreted_instructions=0' probe-report.txt)) { throw 'Native diagnostic counters missing' }
           & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-ta | Tee-Object -FilePath probe-report.txt -Append
           if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'FULL_RUNTIME_TA=PASS' probe-report.txt)) { throw 'Synthetic full runtime TA stop failed' }
+          if (!(Select-String -Quiet -SimpleMatch 'VOLATILE_VMU=PASS' probe-report.txt)) { throw 'Volatile VMU test failed' }
           & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-budget | Tee-Object -FilePath probe-report.txt -Append
           if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'FULL_RUNTIME_BUDGET=PASS' probe-report.txt)) { throw 'Synthetic full runtime budget failed' }
           & ./static-build/Release/ray2dream-cranelift-boot.exe --native-slices -1 --check-disc
