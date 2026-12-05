@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+// Experimental bridge API shared by the runtime fixture and future dispatcher.
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
+#include "dream/runtime/mem/dc_memory.h"
+#include "dream/runtime/sh4/ctx.h"
+#include "dream/runtime/system.h"
+#include "dream/runtime/sh4/ops.h"
+#include "dream/runtime/fenv.h"
+#ifndef RAY2DREAM_BRIDGE_STATIC
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
+
+namespace ray2dream::cranelift {
+using namespace dream;
+struct NativeState {
+    uint32_t regs[71]{};
+    uint8_t test_ram[64]{};
+    uint32_t fault=0;
+    uint64_t cycles=0;
+    uint32_t action=0,argument=0;
+};
+static_assert(sizeof(NativeState)==368 && offsetof(NativeState,cycles)==352 && offsetof(NativeState,action)==360);
+struct Frame {
+    NativeState state;
+    mem::DcMemory* bus=nullptr;
+    sh4::Ctx* live=nullptr;
+};
+static_assert(std::is_standard_layout_v<Frame> && offsetof(Frame,state)==0);
+using Read=uint32_t(*)(NativeState*,uint32_t,uint32_t);
+using Write=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
+using Service=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
+#ifdef RAY2DREAM_BRIDGE_STATIC
+extern "C" uint32_t ray2dream_bridge_abi();
+extern "C" size_t ray2dream_bridge_state_size();
+extern "C" void* ray2dream_bridge_compile(const uint16_t*,size_t);
+extern "C" int ray2dream_bridge_execute(const void*,NativeState*,Read,Write,Service);
+extern "C" void ray2dream_bridge_free(void*);
+#endif
+struct Api {
+#ifndef RAY2DREAM_BRIDGE_STATIC
+#ifdef _WIN32
+    HMODULE handle;
+#else
+    void* handle;
+#endif
+#endif
+    uint32_t(*abi)();
+    size_t(*size)();
+    void*(*compile)(const uint16_t*,size_t);
+    int(*execute)(const void*,NativeState*,Read,Write,Service);
+    void(*free_code)(void*);
+    #ifndef RAY2DREAM_BRIDGE_STATIC
+    template<class T> T symbol(const char* name){
+#ifdef _WIN32
+        auto p=GetProcAddress(handle,name);
+#else
+        auto p=dlsym(handle,name);
+#endif
+        if(!p)throw std::runtime_error(name);
+        return reinterpret_cast<T>(p);
+    }
+    #endif
+    explicit Api(const char* path){
+#ifdef RAY2DREAM_BRIDGE_STATIC
+        (void)path;
+        abi=&ray2dream_bridge_abi;size=&ray2dream_bridge_state_size;
+        compile=&ray2dream_bridge_compile;execute=&ray2dream_bridge_execute;
+        free_code=&ray2dream_bridge_free;
+#else
+#ifdef _WIN32
+        handle=LoadLibraryA(path);
+#else
+        handle=dlopen(path,RTLD_NOW|RTLD_LOCAL);
+#endif
+        if(!handle)throw std::runtime_error("cannot load Rust bridge");
+        abi=symbol<decltype(abi)>("ray2dream_bridge_abi");
+        size=symbol<decltype(size)>("ray2dream_bridge_state_size");
+        compile=symbol<decltype(compile)>("ray2dream_bridge_compile");
+        execute=symbol<decltype(execute)>("ray2dream_bridge_execute");
+        free_code=symbol<decltype(free_code)>("ray2dream_bridge_free");
+#endif
+        if(abi()!=5||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
+    }
+    Api(const Api&)=delete;
+    Api& operator=(const Api&)=delete;
+    ~Api(){
+#ifndef RAY2DREAM_BRIDGE_STATIC
+#ifdef _WIN32
+        FreeLibrary(handle);
+#else
+        dlclose(handle);
+#endif
+#endif
+    }
+};
+// CPU state and bus callbacks. Device failures must not unwind through Rust.
+NativeState pack(const sh4::Ctx& c);
+void unpack(const NativeState& s,sh4::Ctx& c);
+uint32_t read_bus(NativeState* s,uint32_t addr,uint32_t width) noexcept;
+void write_bus(NativeState* s,uint32_t addr,uint32_t width,uint32_t val) noexcept;
+void cpu_service(NativeState* s,uint32_t op,uint32_t n,uint32_t m) noexcept;
+// Returns 0 on normal completion, 10 on exception-handler return, otherwise failure.
+int execute_live(Api& api,const void* code,System& sys);
+} // namespace ray2dream::cranelift
