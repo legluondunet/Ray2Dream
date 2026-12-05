@@ -211,3 +211,7 @@ Commits the exact Cargo.lock from successful workflow 48 (79 resolved packages; 
 ## Prototype 54: native guest writes to real PowerVR TA FIFO
 
 Adds an exact-argument built-in synthetic `--self-test-ta` fixture. It writes one 32-byte packet through the actual device mapping and must stop on the existing first-TA callback during the final store, before the next guest instruction. The launcher checks PC, unchanged sentinel register, zero memory faults and zero legacy interpreter activity; the native diagnostic marks interrupted-slice counters incomplete. CI runs it alongside the PVR ID fixture on both platforms. This validates the launcher-to-device stop path, not game rendering or actual game data. No external fixture or original game bytes are accepted by this test.
+
+## Prototype 55: interactive lifetime and explicit diagnostic budgets
+
+The graphical native session no longer has the unconditional 256-slice cutoff. Headless runs default to 256 slices, optionally overridden by `--native-slices N` (1..1,000,000), and report exit code 3 when this diagnostic limit is reached instead of masquerading as a successful game return. The existing frame/guest-time stops still apply. The actual failure reason and hexadecimal PC are retained in the report. The standalone boot probe also enforces native-only execution. A fixed synthetic self-loop checks two complete 4096-block slices, one code generation and no legacy interpreter activity; CI rejects an invalid slice limit. Interactive play with an original CHD has not yet been validated.

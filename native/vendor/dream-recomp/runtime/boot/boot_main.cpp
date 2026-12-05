@@ -1539,8 +1539,13 @@ int main(int argc, char** argv) {
 #ifdef RAY2DREAM_CRANELIFT
     // Fixed built-in test only; never accepts external bytes or a replacement game image.
     const bool synthetic_ta=argc==2&&!std::strcmp(argv[1],"--self-test-ta");
-    const bool synthetic_runtime=synthetic_ta||(argc==2&&!std::strcmp(argv[1],"--self-test-runtime"));
+    const bool synthetic_budget=argc==2&&!std::strcmp(argv[1],"--self-test-budget");
+    const bool synthetic_runtime=synthetic_ta||synthetic_budget||(argc==2&&!std::strcmp(argv[1],"--self-test-runtime"));
     if(synthetic_runtime)argc=1;
+    // The graphical session is interactive; the diagnostic headless path
+    // remains bounded unless the caller explicitly requests a larger budget.
+    size_t native_slice_limit=0;
+    bool native_slice_limit_set=false;
 #endif
     std::string config, report, sample_file, dump;
     std::filesystem::path state_dir="savestates";
@@ -1634,6 +1639,17 @@ int main(int argc, char** argv) {
     std::string replay_only;
     for (int i = 1; i < argc; ++i) {
 #ifdef RAY2DREAM_DIRECT_BOOT
+#ifdef RAY2DREAM_CRANELIFT
+        if (!std::strcmp(argv[i],"--native-slices") && i+1<argc){
+            std::string_view value=argv[++i];size_t n=0;
+            for(char c:value){
+                if(c<'0'||c>'9'||n>100000){std::fprintf(stderr,"--native-slices requires 1..1000000\n");return 2;}
+                n=n*10+size_t(c-'0');
+            }
+            if(!n||n>1000000){std::fprintf(stderr,"--native-slices requires 1..1000000\n");return 2;}
+            native_slice_limit=n;native_slice_limit_set=true;
+        } else
+#endif
         if (!std::strcmp(argv[i], "--disc") && i+1<argc) original_disc=argv[++i];
         else if (!std::strcmp(argv[i], "--check-disc")) check_disc=true;
         else if (!std::strcmp(argv[i], "--headless")) direct_headless=true;
@@ -1766,6 +1782,8 @@ int main(int argc, char** argv) {
                       "  --headless    run without a Vulkan window\n"
                       "  --self-test-runtime  built-in synthetic device integration test\n"
                       "  --self-test-ta       built-in PowerVR FIFO stop integration test\n"
+                      "  --self-test-budget   built-in bounded dispatcher integration test\n"
+                      "  --native-slices N    diagnostic limit (1..1000000; headless default 256)\n"
                       "  --max-frames N / --max-seconds S / --stop-on-ta\n"
                       "  --report FILE  diagnostic report\n"
                       "  --vmu FILE     explicitly choose a memory card\n"
@@ -1805,6 +1823,8 @@ int main(int argc, char** argv) {
     if (direct) window_mode=!direct_headless && !check_disc;
 #ifdef RAY2DREAM_CRANELIFT
     if(synthetic_runtime){window_mode=false;no_audio=true;rtc_seed=1;stop_on_ta=synthetic_ta;}
+    if(!native_slice_limit_set&&!window_mode)native_slice_limit=256;
+    if(synthetic_budget)native_slice_limit=2;
 #endif
 #else
     if (config.empty()) {
@@ -1839,7 +1859,10 @@ int main(int argc, char** argv) {
         const auto append=[&](uint16_t word){
             bytes.push_back(char(word&0xff));bytes.push_back(char(word>>8));
         };
-        if(synthetic_ta){
+        if(synthetic_budget){
+            // BRA to its own address, with NOP delay slot.
+            append(0xaffe);append(0x0009);
+        }else if(synthetic_ta){
             // Fixed independently authored test: eight 32-bit writes to the
             // real TA FIFO. The final store triggers the existing first-TA
             // stop callback. No subsequent guest instruction may execute.
@@ -2786,7 +2809,7 @@ int main(int argc, char** argv) {
         return request==2;
     };
 #ifdef RAY2DREAM_CRANELIFT
-    std::printf("Experimental Cranelift backend: save states disabled; bounded run\n");
+    std::printf("Experimental Cranelift backend: save states disabled; native slice limit=%zu (0=interactive)\n",native_slice_limit);
 #else
     std::printf("F5 saves state, F8 loads state, F6/F7 select slot, hold F4 for fast forward\n");
 #endif
@@ -2798,6 +2821,7 @@ int main(int argc, char** argv) {
         size_t prepared=0,generated=0,reused=0,blocks=0,services=0,discoveries=0,slices=0,redirects=0;
         bool incomplete=false,in_slice=false;
     } native_diag;
+    std::string native_failure;
 #endif
     try {
 #ifdef RAY2DREAM_CRANELIFT
@@ -2820,7 +2844,7 @@ int main(int argc, char** argv) {
             // Each slice has a bounded dispatch/discovery budget. On a nonlocal
             // return, the next slice resumes at the new PC, not the old C++ frame.
             bool returned=false;
-            for(unsigned slice=0;slice<256;++slice){
+            while(!native_slice_limit||native_diag.slices<native_slice_limit){
                 ++native_diag.slices;native_diag.in_slice=true;
                 auto result=run_boot_probe(plan,sys,bios,end,4096,64);
                 native_diag.in_slice=false;
@@ -2835,11 +2859,12 @@ int main(int argc, char** argv) {
                 if(result.dispatch.stop==MultiPlan::Stop::ReachedEnd){returned=true;break;}
                 if(result.dispatch.stop==MultiPlan::Stop::Budget||
                    result.dispatch.stop==MultiPlan::Stop::DiscoveryLimit)continue;
-                throw std::runtime_error("Cranelift dispatch stopped at PC "+std::to_string(sys.ctx.pc)+
-                    ", reason "+std::to_string(static_cast<int>(result.dispatch.stop))+
-                    ", native status "+std::to_string(result.dispatch.native_status));
+                char reason[192];
+                std::snprintf(reason,sizeof reason,"Cranelift dispatch stopped at PC %08x, reason %s, native status %d",
+                    sys.ctx.pc,stop_name(result.dispatch.stop),result.dispatch.native_status);
+                throw std::runtime_error(reason);
             }
-            if(!returned)stop="Cranelift diagnostic slice limit";
+            if(!returned){stop="Cranelift diagnostic slice limit";rc=3;}
             std::printf("Cranelift compiled blocks: %zu\n",plan.compilations());
         }
 #else
@@ -2882,6 +2907,9 @@ int main(int argc, char** argv) {
         stop = s.why;
     } catch (const std::exception& e) {
         stop = "fault";
+#ifdef RAY2DREAM_CRANELIFT
+        native_failure=e.what();
+#endif
         std::fprintf(stderr, "fault: %s (hooks at fault: %p, system: %p)\n", e.what(),
                      static_cast<void*>(dream::sh4::hooks()), static_cast<void*>(&sys));
         rc = 1;
@@ -3040,17 +3068,18 @@ int main(int argc, char** argv) {
         "\n[Cranelift native diagnostics]\n"
         "bridge_abi=7 prepared_entries=%zu unique_generated=%zu pool_hits=%zu\n"
         "completed_slice_blocks=%zu completed_slice_services=%zu completed_slice_discoveries=%zu\n"
-        "slices=%zu nonlocal_returns=%zu incomplete_counts=%u\n"
+        "slices=%zu slice_limit=%zu nonlocal_returns=%zu incomplete_counts=%u\n"
         "last_synchronized_pc=%08x pr=%08x cycles=%llu\n"
         "legacy_interpreter_runs=%llu legacy_interpreted_instructions=%llu\n"
         "persistent_native_cache=disabled\n",
         native_diag.prepared,native_diag.generated,native_diag.reused,native_diag.blocks,
-        native_diag.services,native_diag.discoveries,native_diag.slices,native_diag.redirects,
-        unsigned(native_diag.incomplete),sys.ctx.pc,sys.ctx.pr,
+        native_diag.services,native_diag.discoveries,native_diag.slices,native_slice_limit,native_diag.redirects,
+        unsigned(native_diag.incomplete||sys.interrupts_delivered||sys.traps_taken),sys.ctx.pc,sys.ctx.pr,
         static_cast<unsigned long long>(sys.ctx.cycles),
         static_cast<unsigned long long>(sys.interpreter_runs),
         static_cast<unsigned long long>(sys.interpreted_instructions));
     text+=native_summary;
+    if(!native_failure.empty())text+="native_failure="+native_failure+"\n";
 #endif
     std::fputs(text.c_str(), stdout);
     {
@@ -3144,6 +3173,13 @@ int main(int argc, char** argv) {
     if (stop_on_ta && !reached_ta && rc == 0)
         rc = 1;
 #ifdef RAY2DREAM_CRANELIFT
+    if(synthetic_budget){
+        const bool ok=rc==3&&native_diag.slices==2&&native_diag.blocks==8192&&
+            native_diag.generated==1&&sys.ctx.pc==0x8c010000u&&sys.ctx.cycles>0&&
+            sys.interpreter_runs==0&&sys.interpreted_instructions==0&&sys.memory.faults().total()==0;
+        std::printf("FULL_RUNTIME_BUDGET=%s slices=%zu blocks=%zu\n",ok?"PASS":"FAIL",native_diag.slices,native_diag.blocks);
+        return ok?0:1;
+    }
     if(synthetic_ta){
         const bool ok=rc==0&&reached_ta&&!std::strcmp(stop,"first TA FIFO data")&&
             sys.ctx.pc==0x8c010020u&&sys.ctx.r[0]==0&&sys.memory.faults().total()==0&&

@@ -109,7 +109,8 @@ NativeState pack(const sh4::Ctx& c){
     for(unsigned i=0;i<8;++i)s.regs[62+i]=c.r_bank[i];
     s.regs[70]=c.next_event==0;s.cycles=c.cycles;return s;
 }
-// CPU state is committed only on successful block completion.
+// Bus callbacks publish the live CPU state before device accesses. A failed
+// block may therefore have observable partial effects and must never be retried.
 int execute_live(Api& api,const void* code,System& sys){
     std::exception_ptr deferred;
     Frame f{pack(sys.ctx),&sys.memory,&sys.ctx,&deferred};

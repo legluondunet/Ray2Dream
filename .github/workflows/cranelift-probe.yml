@@ -116,6 +116,11 @@ jobs:
           grep -F 'persistent_native_cache=disabled' probe-report.txt
           ./oracle-build/ray2dream-cranelift-boot --self-test-ta | tee -a probe-report.txt
           grep -F 'FULL_RUNTIME_TA=PASS' probe-report.txt
+          ./oracle-build/ray2dream-cranelift-boot --self-test-budget | tee -a probe-report.txt
+          grep -F 'FULL_RUNTIME_BUDGET=PASS' probe-report.txt
+          rc=0
+          ./oracle-build/ray2dream-cranelift-boot --native-slices -1 --check-disc || rc=$?
+          test "$rc" = 2
           printf 'not a CHD' > "$isolated/invalid.chd"
           rc=0
           ./oracle-build/ray2dream-cranelift-boot --check-disc --disc "$isolated/invalid.chd" || rc=$?
@@ -162,6 +167,11 @@ jobs:
           if (!(Select-String -Quiet -SimpleMatch 'legacy_interpreter_runs=0 legacy_interpreted_instructions=0' probe-report.txt)) { throw 'Native diagnostic counters missing' }
           & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-ta | Tee-Object -FilePath probe-report.txt -Append
           if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'FULL_RUNTIME_TA=PASS' probe-report.txt)) { throw 'Synthetic full runtime TA stop failed' }
+          & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-budget | Tee-Object -FilePath probe-report.txt -Append
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'FULL_RUNTIME_BUDGET=PASS' probe-report.txt)) { throw 'Synthetic full runtime budget failed' }
+          & ./static-build/Release/ray2dream-cranelift-boot.exe --native-slices -1 --check-disc
+          if ($LASTEXITCODE -ne 2) { throw 'Expected invalid native slice limit rejection' }
+          $global:LASTEXITCODE = 0
           $invalid = Join-Path $isolated 'invalid.chd'
           Set-Content -LiteralPath $invalid -Value 'not a CHD'
           & ./static-build/Release/ray2dream-cranelift-boot.exe --check-disc --disc $invalid

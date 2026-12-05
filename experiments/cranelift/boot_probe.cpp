@@ -132,7 +132,7 @@ int inspect_original(Api& api,const std::filesystem::path& path){
         <<"\nrelocations_not_executed=1\n";
     return 0;
 }
-static const char* stop_name(MultiPlan::Stop stop){
+const char* stop_name(MultiPlan::Stop stop) noexcept{
     using S=MultiPlan::Stop;
     switch(stop){
     case S::ReachedEnd:return "returned";
@@ -149,7 +149,7 @@ static const char* stop_name(MultiPlan::Stop stop){
 int probe_original_boot(Api& api,const std::filesystem::path& path){
     auto disc=open_original_disc(path);
     auto original=ray2dream::read_original(*disc);
-    System sys;sys.install();hle::Bios bios(sys);
+    System sys;sys.install();sys.native_only=true;hle::Bios bios(sys);
     bios.attach_disc(disc.get());
     const auto region=hle::region_from_name(original.config.region);
     bios.set_locale(hle::Language::English,region,hle::broadcast_for(region));

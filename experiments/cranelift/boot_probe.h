@@ -23,6 +23,7 @@ void prepare_boot_plan(MultiPlan& plan,System& sys,const BootImage& image,const 
 // Local, read-only analysis of a verified original CHD. No executable mapping or game run.
 int inspect_original(Api& api,const std::filesystem::path& path);
 // A deliberately bounded diagnostic entry, not the playable renderer/device runtime.
+const char* stop_name(MultiPlan::Stop stop) noexcept;
 struct BootProbeResult {
     MultiPlan::Result dispatch{MultiPlan::Stop::Missing,0};
     bool redirected=false;
