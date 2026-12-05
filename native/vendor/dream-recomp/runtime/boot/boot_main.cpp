@@ -2765,7 +2765,7 @@ int main(int argc, char** argv) {
         {
             using namespace ray2dream::cranelift;
             Api api(nullptr);
-            MultiPlan plan(api);
+            MultiPlan plan(api,true);
             const BootImage image{cfg.load_address,cfg.entry,bytes.size()/2};
             if(bytes.empty()||(bytes.size()&1u))throw std::runtime_error("invalid boot image size");
             prepare_boot_plan(plan,sys,image,boot_plan_config(cfg,image));

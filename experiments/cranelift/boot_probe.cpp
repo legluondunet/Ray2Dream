@@ -67,7 +67,7 @@ void prepare_boot_plan(MultiPlan& plan,System& sys,const BootImage& image,const 
     plan.add_range(image.base,image.words,std::min<size_t>(1000000,image.words));
     for(const auto& r:cfg.relocations)
         plan.add_range(r.base,r.words,std::min<size_t>(1000000,r.words));
-    plan.prepare(sys,image.base,cfg.seeds);
+    if(!plan.lazy())plan.prepare(sys,image.base,cfg.seeds);
 }
 static std::unique_ptr<gdrom::Disc> open_original_disc(const std::filesystem::path& path){
     auto ext=path.extension().string();
@@ -158,7 +158,7 @@ int probe_original_boot(Api& api,const std::filesystem::path& path){
     std::cout<<"edition="<<original.region<<" headless_diagnostic=1"
         <<"\nmain_seeds="<<config.seeds.size()<<" relocation_ranges="<<config.relocations.size()
         <<"\nblock_service_budget=256 discovery_budget=16\n"<<std::flush;
-    MultiPlan plan(api);
+    MultiPlan plan(api,true);
     prepare_boot_plan(plan,sys,image,config);
     const auto result=run_boot_probe(plan,sys,bios,sys.ctx.pr,256,16);
     std::cout<<"stop="<<(result.redirected?"nonlocal_return":stop_name(result.dispatch.stop))

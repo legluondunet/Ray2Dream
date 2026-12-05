@@ -127,6 +127,30 @@ pub(super) fn discover(image:&[u16],base:u32,seeds:&[u32],limit:usize)->Result<P
     Ok(result)
 }
 
+// Discover only a prefix starting at the actual guest PC. No speculative graph
+// traversal. End at bus operations so guest writes cannot leave later decoded
+// instructions in this block stale; branch/delay pairs remain indivisible.
+pub(super) fn prefix(words:&[u16])->(usize,bool){
+    if words.is_empty()||words.len()>MAX_BLOCK_WORDS{return (0,false);}
+    for (i,&w) in words.iter().enumerate(){
+        if let Some(flow)=branch(w){
+            if !flow.delayed(){return (i+1,false);}
+            let Some(&slot)=words.get(i+1) else{return (i,false);};
+            if branch(slot).is_some(){return (i,false);}
+            match decode(slot){
+                Ok(Op::PcLoad(_)|Op::Mova)|Err(_)=>return (i,false),
+                Ok(_)=>return (i+2,true),
+            }
+        }
+        let Ok(op)=decode(w) else{return (i,false);};
+        if matches!(op,Op::Load(..)|Op::Store(..)|Op::AddrMem(..)|Op::PcLoad(..)|
+            Op::ByteLogic(..)|Op::Special(_,_,true)|Op::Mac(..)|Op::FpWrite(true)|
+            Op::FpMem(..)|Op::SrWrite(..)|Op::SrPush|Op::Tas|Op::Pref|Op::Movca|Op::CacheHint){
+            return (i+1,false);
+        }
+    }
+    (words.len(),false)
+}
 pub(super) fn self_test()->Result<(),Box<dyn std::error::Error>>{
     const BASE:u32=0x8c010000;
     let image=[0xe103,0xe000,0x7001,0x4110,0x8bfc,0xb002,0x0009,0xa003,0x0009,0x7005,0x000b,0x0009];
@@ -174,6 +198,19 @@ pub(super) fn self_test()->Result<(),Box<dyn std::error::Error>>{
     ]{
         if discover(image,BASE,seeds,limit).is_ok(){return Err("invalid discovery accepted".into());}
     }
+    for (words,expected) in [
+        (&[0xe001,0x2122,0xe002][..],(2,false)),
+        (&[0xe001,0xffff][..],(1,false)),
+        (&[0xffff][..],(0,false)),
+        (&[0x0009,0xa000][..],(1,false)),
+        (&[0xa000,0x0009][..],(2,true)),
+        (&[0xa000,0x9000][..],(0,false)),
+        (&[0x0009;64][..],(64,false)),
+        (&[0x8900,0x0009][..],(1,false)),
+    ]{
+        if prefix(words)!=expected{return Err("lazy prefix classification mismatch".into());}
+    }
+    println!("PASS: bounded lazy prefixes, memory barriers and atomic delay pairs");
     println!("PASS: static discovery, direct/indirect control flow, late splits, limits, unsupported words and delay-slot guards");
     Ok(())
 }

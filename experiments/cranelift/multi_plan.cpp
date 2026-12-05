@@ -12,7 +12,9 @@ void MultiPlan::add_range(uint32_t base,size_t count,size_t limit){
     for(const auto& r:regions_)
         if(uint64_t(base)<uint64_t(r->base)+r->count*2&&uint64_t(r->base)<end)
             throw std::runtime_error("overlapping dispatcher RAM ranges");
-    regions_.push_back(std::make_unique<Region>(api_,base,count,limit));
+    auto region=std::make_unique<Region>(api_,base,count,limit);
+    if(lazy_){region->plan.configure_lazy(base,count);region->prepared=true;}
+    regions_.push_back(std::move(region));
 }
 MultiPlan::Region* MultiPlan::find(uint32_t pc)const noexcept{
     pc=canonical_ram_pc(pc);
@@ -21,7 +23,7 @@ MultiPlan::Region* MultiPlan::find(uint32_t pc)const noexcept{
 }
 void MultiPlan::prepare(System& sys,uint32_t base,const std::vector<uint32_t>& seeds){
     auto* r=find(base);
-    if(!r||r->base!=base)throw std::runtime_error("unknown dispatcher RAM range");
+    if(lazy_||!r||r->base!=base)throw std::runtime_error("unknown dispatcher RAM range");
     r->plan.discover_and_prepare(sys,r->base,r->count,seeds,r->limit);
     r->prepared=true;
 }

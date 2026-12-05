@@ -56,6 +56,7 @@ using Service=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
 extern "C" uint32_t ray2dream_bridge_abi();
 extern "C" size_t ray2dream_bridge_state_size();
 extern "C" void* ray2dream_bridge_compile(const uint16_t*,size_t);
+extern "C" uint32_t ray2dream_bridge_block_span(const uint16_t*,size_t);
 extern "C" int ray2dream_bridge_execute(const void*,NativeState*,Read,Write,Service);
 extern "C" void ray2dream_bridge_free(void*);
 extern "C" void* ray2dream_bridge_discover(const uint16_t*,size_t,uint32_t,const uint32_t*,size_t,size_t);
@@ -74,6 +75,7 @@ struct Api {
     uint32_t(*abi)();
     size_t(*size)();
     void*(*compile)(const uint16_t*,size_t);
+    uint32_t(*block_span)(const uint16_t*,size_t);
     int(*execute)(const void*,NativeState*,Read,Write,Service);
     void(*free_code)(void*);
     void*(*discover)(const uint16_t*,size_t,uint32_t,const uint32_t*,size_t,size_t);
@@ -95,7 +97,7 @@ struct Api {
 #ifdef RAY2DREAM_BRIDGE_STATIC
         (void)path;
         abi=&ray2dream_bridge_abi;size=&ray2dream_bridge_state_size;
-        compile=&ray2dream_bridge_compile;execute=&ray2dream_bridge_execute;
+        compile=&ray2dream_bridge_compile;block_span=&ray2dream_bridge_block_span;execute=&ray2dream_bridge_execute;
         free_code=&ray2dream_bridge_free;
         discover=&ray2dream_bridge_discover;plan_count=&ray2dream_bridge_plan_count;
         plan_copy=&ray2dream_bridge_plan_copy;plan_free=&ray2dream_bridge_plan_free;
@@ -109,6 +111,7 @@ struct Api {
         abi=symbol<decltype(abi)>("ray2dream_bridge_abi");
         size=symbol<decltype(size)>("ray2dream_bridge_state_size");
         compile=symbol<decltype(compile)>("ray2dream_bridge_compile");
+        block_span=symbol<decltype(block_span)>("ray2dream_bridge_block_span");
         execute=symbol<decltype(execute)>("ray2dream_bridge_execute");
         free_code=symbol<decltype(free_code)>("ray2dream_bridge_free");
         discover=symbol<decltype(discover)>("ray2dream_bridge_discover");
@@ -116,7 +119,7 @@ struct Api {
         plan_copy=symbol<decltype(plan_copy)>("ray2dream_bridge_plan_copy");
         plan_free=symbol<decltype(plan_free)>("ray2dream_bridge_plan_free");
 #endif
-        if(abi()!=6||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
+        if(abi()!=7||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
     }
     // Pool owns only weak references. A plan owns its compiled code, and Api
     // must outlive all plans and returned handles (single runtime thread).

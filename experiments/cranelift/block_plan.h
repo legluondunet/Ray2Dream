@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <vector>
+#include <set>
 namespace dream::hle { class Bios; }
 
 namespace ray2dream::cranelift {
@@ -27,6 +28,8 @@ public:
     BlockPlan(const BlockPlan&)=delete;
     BlockPlan& operator=(const BlockPlan&)=delete;
     bool prepare(System& sys,uint32_t pc,size_t words);
+    // Configure a bounded range for on-demand compilation at the actual PC.
+    void configure_lazy(uint32_t base,size_t count);
     // Replaces the old plan only after all discovered blocks compile successfully.
     std::vector<DiscoveryEntry> discover_and_prepare(System& sys,uint32_t base,size_t count,
         const std::vector<uint32_t>& seeds,size_t limit);
@@ -50,6 +53,9 @@ private:
     uint32_t image_base_=0;
     size_t image_count_=0,discovery_limit_=0,extensions_=0;
     std::vector<uint32_t> seeds_;
+    bool lazy_=false;
+    std::set<uint32_t> delay_slots_;
+    bool prepare_lazy(System& sys,uint32_t pc);
     static bool snapshot(System& sys,uint32_t pc,size_t count,std::vector<uint16_t>& out,size_t max_count=64);
 };
 }

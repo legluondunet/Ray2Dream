@@ -803,6 +803,48 @@ static void test_code_pool(Api& api){
     std::cout<<"PASS: shared native code across distinct PCs, relative loads, independent invalidation and weak lifetime\n";
 }
 
+static void test_lazy_dispatch(Api& api){
+    constexpr uint32_t pc=0x8c010000,end=pc+0x100;
+    constexpr uint16_t words[]={0x2121,0xe001,0x000b,0x0009};
+    System sys;sys.install();
+    for(size_t i=0;i<std::size(words);++i)sys.memory.write16(pc+2*i,words[i]);
+    auto init=[&]{
+        sys.ctx.pc=pc;sys.ctx.pr=end;sys.ctx.r[0]=0;
+        sys.ctx.r[1]=pc+2;sys.ctx.r[2]=0xe007;sys.ctx.cycles=0;
+        sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+    };
+    init();
+    MultiPlan plan(api,true);
+    plan.add_range(pc,std::size(words),16);
+    require(plan.compilations()==0,"lazy plan compiled eagerly");
+    auto first=plan.run(sys,end,1,1);
+    require(first.stop==MultiPlan::Stop::Budget&&first.blocks==1&&first.discoveries==1&&
+        sys.ctx.pc==pc+2&&sys.memory.read16(pc+2)==0xe007,"lazy store boundary");
+    auto done=plan.run(sys,end,8,1);
+    require(done.stop==MultiPlan::Stop::ReachedEnd&&done.blocks==1&&done.discoveries==1&&
+        sys.ctx.r[0]==7&&plan.compilations()==2,"lazy modified instruction execution");
+    const auto expected=pack(sys.ctx);
+    init();
+    auto again=plan.run(sys,end,8,0);
+    require(again.stop==MultiPlan::Stop::ReachedEnd&&again.blocks==2&&again.discoveries==0,
+        "lazy code reuse");
+    sys.memory.write16(pc+2,0xe001);init();
+    devinterp::Options opts;opts.call_translated=false;opts.max_instructions=4;
+    devinterp::Stats stats;
+    auto ref=devinterp::run(sys.ctx,sys.memory,0xffffffffu,opts,&stats);
+    require(ref==devinterp::Stop::StepLimit&&stats.instructions==4&&sys.ctx.pc==end,
+        "lazy oracle stop");
+    auto actual=pack(sys.ctx);
+    for(unsigned i=0;i<70;++i)require(actual.regs[i]==expected.regs[i],"lazy oracle register");
+    require(actual.cycles==expected.cycles,"lazy oracle cycles");
+    sys.ctx.pc=pc+6;
+    auto bad=plan.run(sys,end,8,1);
+    require(bad.stop==MultiPlan::Stop::DiscoveryRejected&&bad.blocks==0,
+        "lazy delay slot accepted as new entry");
+    require(plan.compilations()==2,"lazy invalid entry compiled");
+    std::cout<<"PASS: lazy native dispatch, self-modifying next instruction, bounded discovery and delay-slot guard\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -887,6 +929,7 @@ int main(int argc,char** argv){
         test_native_only_guard();
         test_dispatch_aliases(api);
         test_code_pool(api);
+        test_lazy_dispatch(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

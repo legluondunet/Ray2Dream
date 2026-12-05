@@ -27,9 +27,32 @@ bool BlockPlan::prepare(System& sys,uint32_t pc,size_t count){
     ++compilations_;
     return true;
 }
+void BlockPlan::configure_lazy(uint32_t base,size_t count){
+    constexpr uint32_t ram_base=0x8c000000;
+    if(image_count_||!entries_.empty()||base<ram_base||(base&1u)||count==0||
+        count>mem::DcMemory::kRamSize/2||uint64_t(base-ram_base)+count*2>mem::DcMemory::kRamSize)
+        throw std::runtime_error("invalid lazy RAM range");
+    lazy_=true;image_base_=base;image_count_=count;
+}
+bool BlockPlan::prepare_lazy(System& sys,uint32_t pc){
+    if(!lazy_||(pc&1u)||pc<image_base_||delay_slots_.count(pc))return false;
+    const size_t offset=(pc-image_base_)/2;
+    if(offset>=image_count_)return false;
+    std::vector<uint16_t> words;
+    if(!snapshot(sys,pc,std::min<size_t>(64,image_count_-offset),words))return false;
+    const uint32_t span=api_.block_span(words.data(),words.size());
+    const size_t count=span&0xffffu;
+    const bool delay=(span&0x10000u)!=0;
+    if((span&0xfffe0000u)||!count||count>words.size()||(delay&&count<2))return false;
+    const uint32_t slot=pc+uint32_t((count-1)*2);
+    if(delay&&entries_.count(slot))return false;
+    if(!prepare(sys,pc,count))return false;
+    if(delay)delay_slots_.insert(slot);
+    return true;
+}
 std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t base,size_t count,
     const std::vector<uint32_t>& seeds,size_t limit){
-    if(limit==0||limit>1000000||seeds.empty()||seeds.size()>limit)
+    if(lazy_||limit==0||limit>1000000||seeds.empty()||seeds.size()>limit)
         throw std::runtime_error("invalid discovery budget or seed list");
     std::vector<uint16_t> image;
     if(!snapshot(sys,base,count,image,mem::DcMemory::kRamSize/2))
@@ -149,6 +172,12 @@ BlockPlan::Result BlockPlan::run_resolving(System& sys,uint32_t end,size_t budge
         if(!image_count_||(pc&1u)||pc<image_base_||
             uint64_t(pc-image_base_)/2>=image_count_)return result;
         if(attempted==extension_budget)return {Stop::DiscoveryLimit,done,0,services,attempted};
+        if(lazy_){
+            ++attempted;
+            if(!prepare_lazy(sys,pc))return {Stop::DiscoveryRejected,done,0,services,attempted};
+            ++extensions_;
+            continue;
+        }
         // Re-running discovery with all known seeds rejects an indirect transfer into
         // a known delay slot and splits earlier blocks when a new valid leader appears.
         auto seeds=seeds_;

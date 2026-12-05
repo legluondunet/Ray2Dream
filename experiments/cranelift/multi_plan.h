@@ -10,7 +10,8 @@ class MultiPlan {
 public:
     using Stop=BlockPlan::Stop;
     using Result=BlockPlan::Result;
-    explicit MultiPlan(Api& api):api_(api){}
+    explicit MultiPlan(Api& api,bool lazy=false):api_(api),lazy_(lazy){}
+    bool lazy()const noexcept{return lazy_;}
     void add_range(uint32_t base,size_t count,size_t limit);
     void prepare(System& sys,uint32_t base,const std::vector<uint32_t>& seeds);
     Result run(System& sys,uint32_t end,size_t budget,size_t discovery_budget,hle::Bios* bios=nullptr);
@@ -29,6 +30,7 @@ private:
     };
     Region* find(uint32_t pc)const noexcept;
     Api& api_;
+    bool lazy_;
     std::vector<std::unique_ptr<Region>> regions_;
 };
 }

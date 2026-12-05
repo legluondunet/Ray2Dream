@@ -5,7 +5,7 @@ include!("main.rs");
 use std::ffi::c_void;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 #[no_mangle]
-pub extern "C" fn ray2dream_bridge_abi()->u32{6}
+pub extern "C" fn ray2dream_bridge_abi()->u32{7}
 #[no_mangle]
 pub extern "C" fn ray2dream_bridge_state_size()->usize{std::mem::size_of::<Machine>()}
 #[no_mangle]
@@ -82,4 +82,14 @@ pub unsafe extern "C" fn ray2dream_bridge_plan_copy(plan:*const c_void,dest:*mut
 #[no_mangle]
 pub unsafe extern "C" fn ray2dream_bridge_plan_free(plan:*mut c_void){
     if !plan.is_null(){drop(unsafe{Box::from_raw(plan.cast::<DiscoveryReport>())});}
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ray2dream_bridge_block_span(words:*const u16,len:usize)->u32{
+    if words.is_null()||!(1..=64).contains(&len){return 0;}
+    catch_unwind(AssertUnwindSafe(||{
+        let words=unsafe{std::slice::from_raw_parts(words,len)};
+        let (count,delay)=discovery::prefix(words);
+        count as u32|if delay{1<<16}else{0}
+    })).unwrap_or(0)
 }
