@@ -8,6 +8,9 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
+#include <vector>
 #include <stdexcept>
 #include <type_traits>
 #include "dream/runtime/mem/dc_memory.h"
@@ -115,6 +118,11 @@ struct Api {
 #endif
         if(abi()!=6||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
     }
+    // Pool owns only weak references. A plan owns its compiled code, and Api
+    // must outlive all plans and returned handles (single runtime thread).
+    std::shared_ptr<void> acquire(const std::vector<uint16_t>& words);
+    size_t pool_compilations()const noexcept{return pool_compilations_;}
+    size_t pool_hits()const noexcept{return pool_hits_;}
     Api(const Api&)=delete;
     Api& operator=(const Api&)=delete;
     ~Api(){
@@ -126,6 +134,9 @@ struct Api {
 #endif
 #endif
     }
+private:
+    std::map<std::vector<uint16_t>,std::weak_ptr<void>> code_pool_;
+    size_t pool_compilations_=0,pool_hits_=0;
 };
 // CPU state and bus callbacks. Device failures must not unwind through Rust.
 NativeState pack(const sh4::Ctx& c);

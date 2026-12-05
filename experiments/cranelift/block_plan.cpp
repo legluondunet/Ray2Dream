@@ -21,7 +21,7 @@ bool BlockPlan::prepare(System& sys,uint32_t pc,size_t count){
     if(!snapshot(sys,pc,count,words))return false;
     auto existing=entries_.find(pc);
     if(existing!=entries_.end()&&existing->second.words==words)return true;
-    Code code(api_.compile(words.data(),words.size()),api_.free_code);
+    Code code=api_.acquire(words);
     if(!code)return false;
     entries_.insert_or_assign(pc,Entry{std::move(words),std::move(code)});
     ++compilations_;
@@ -34,7 +34,7 @@ std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t
     std::vector<uint16_t> image;
     if(!snapshot(sys,base,count,image,mem::DcMemory::kRamSize/2))
         throw std::runtime_error("invalid discovery RAM image");
-    Code report(api_.discover(image.data(),image.size(),base,seeds.data(),seeds.size(),limit),api_.plan_free);
+    std::unique_ptr<void,void(*)(void*)> report(api_.discover(image.data(),image.size(),base,seeds.data(),seeds.size(),limit),api_.plan_free);
     if(!report)throw std::runtime_error("static discovery failed");
     const auto n=api_.plan_count(report.get());
     if(n==0||n>4*limit)throw std::runtime_error("invalid discovery report length");
@@ -43,7 +43,7 @@ std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t
         throw std::runtime_error("cannot copy discovery report");
     BlockPlan staged(api_);
     // Reuse compiled code for identical blocks, even when a new entry forces other blocks to split.
-    // Move ownership only after every new block has compiled.
+    // Shared handles preserve the old plan even if a later compile fails.
     auto next_seeds=seeds;
     for(const auto& item:entries){
         if(item.kind>DiscoveryEntry::RuntimeControl)
@@ -64,20 +64,29 @@ std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t
             if(actual[i]!=image[offset+i])throw std::runtime_error("RAM changed during discovery");
         auto old=entries_.find(item.pc);
         if(old!=entries_.end()&&old->second.words==actual){
-            staged.entries_.emplace(item.pc,Entry{std::move(actual),Code(nullptr,api_.free_code)});
+            staged.entries_.emplace(item.pc,Entry{std::move(actual),old->second.code});
         }else{
-            Code code(api_.compile(actual.data(),actual.size()),api_.free_code);
+            Code code=api_.acquire(actual);
             if(!code)throw std::runtime_error("discovered block compilation failed");
             staged.entries_.emplace(item.pc,Entry{std::move(actual),std::move(code)});
             ++staged.compilations_;
         }
     }
-    for(auto& [pc,item]:staged.entries_)
-        if(!item.code)item.code=std::move(entries_.at(pc).code);
     entries_=std::move(staged.entries_);
     compilations_+=staged.compilations_;
     image_base_=base;image_count_=count;discovery_limit_=limit;seeds_=std::move(next_seeds);
     return entries;
+}
+// Allocation-free hot-path signature check. Every word is still checked.
+static bool signature_matches(System& sys,uint32_t pc,const std::vector<uint16_t>& words){
+    constexpr uint32_t base=0x8c000000;
+    if((pc&1u)||pc<base||words.empty()||words.size()>64)return false;
+    const uint64_t offset=uint64_t(pc)-base;
+    if(offset+words.size()*2>mem::DcMemory::kRamSize)return false;
+    const auto* ram=sys.memory.ram()+offset;
+    for(size_t i=0;i<words.size();++i)
+        if((uint16_t(ram[2*i])|(uint16_t(ram[2*i+1])<<8))!=words[i])return false;
+    return true;
 }
 // Only the documented existing HLE entry points are callable here. The caller must
 // explicitly supply the Bios instance belonging to sys; no arbitrary host function lookup.
@@ -116,8 +125,7 @@ BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget,hle::Bio
         }
         auto it=entries_.find(key);
         if(it==entries_.end())return stop(Stop::Missing);
-        std::vector<uint16_t> current;
-        if(!snapshot(sys,key,it->second.words.size(),current)||current!=it->second.words){
+        if(!signature_matches(sys,key,it->second.words)){
             entries_.erase(it);
             return stop(Stop::Changed);
         }

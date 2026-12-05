@@ -42,7 +42,7 @@ public:
     size_t compilations()const noexcept{return compilations_;}
     size_t size()const noexcept{return entries_.size();}
 private:
-    using Code=std::unique_ptr<void,void(*)(void*)>;
+    using Code=std::shared_ptr<void>;
     struct Entry { std::vector<uint16_t> words; Code code; };
     Api& api_;
     std::map<uint32_t,Entry> entries_;

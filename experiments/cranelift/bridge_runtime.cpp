@@ -2,6 +2,27 @@
 #include "bridge_runtime.h"
 
 namespace ray2dream::cranelift {
+std::shared_ptr<void> Api::acquire(const std::vector<uint16_t>& words){
+    if(words.empty()||words.size()>64)return {};
+    auto found=code_pool_.find(words);
+    if(found!=code_pool_.end()){
+        if(auto code=found->second.lock()){++pool_hits_;return code;}
+        code_pool_.erase(found);
+    }
+    void* raw=compile(words.data(),words.size());
+    if(!raw)return {};
+    std::shared_ptr<void> code(raw,free_code);
+    ++pool_compilations_;
+    // Bound the weak-key metadata even for a large or frequently rebuilt plan.
+    constexpr size_t cap=65536;
+    if(code_pool_.size()>=cap&&pool_compilations_%1024==0){
+        for(auto it=code_pool_.begin();it!=code_pool_.end();){
+            if(it->second.expired())it=code_pool_.erase(it);else ++it;
+        }
+    }
+    if(code_pool_.size()<cap)code_pool_.emplace(words,code);
+    return code;
+}
 void cpu_service(NativeState* s,uint32_t op,uint32_t n,uint32_t m) noexcept{
     if(n>=16||m>=16){s->fault=5;return;}
     try{

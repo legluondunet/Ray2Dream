@@ -770,6 +770,39 @@ static void test_dispatch_aliases(Api& api){
     std::cout<<"PASS: nine guest RAM alias pairs, three BIOS aliases, native code reuse and preserved architectural PC/PR\n";
 }
 
+static void test_code_pool(Api& api){
+    constexpr uint32_t a=0x8c010000,b=a+0x20,end=a+0x100;
+    constexpr uint16_t words[]={0xd001,0x000b,0x0009};
+    System sys;sys.install();
+    for(auto pc:{a,b})for(size_t i=0;i<std::size(words);++i)
+        sys.memory.write16(pc+2*i,words[i]);
+    sys.memory.write32(a+8,0x12345678);sys.memory.write32(b+8,0xabcdef01);
+    const auto generated=api.pool_compilations(),hits=api.pool_hits();
+    {
+        BlockPlan first(api),second(api);
+        require(first.prepare(sys,a,3)&&second.prepare(sys,b,3),"shared code preparation");
+        require(api.pool_compilations()==generated+1&&api.pool_hits()==hits+1,
+            "identical instruction sequences did not share code");
+        for(auto pc:{a,b}){
+            sys.ctx.pc=pc;sys.ctx.pr=end;sys.ctx.cycles=0;
+            sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+            auto& plan=pc==a?first:second;
+            auto r=plan.run(sys,end,2);
+            require(r.stop==BlockPlan::Stop::ReachedEnd&&r.blocks==1&&
+                sys.ctx.r[0]==(pc==a?0x12345678u:0xabcdef01u),"shared PC-relative execution");
+        }
+        sys.ctx.pc=a;sys.memory.write16(a,0xe003);
+        require(first.run(sys,end,2).stop==BlockPlan::Stop::Changed,"stale shared code accepted");
+        sys.ctx.pc=b;sys.ctx.pr=end;
+        require(second.run(sys,end,2).stop==BlockPlan::Stop::ReachedEnd&&
+            sys.ctx.r[0]==0xabcdef01u,"invalidation damaged independent plan");
+    }
+    BlockPlan fresh(api);
+    require(fresh.prepare(sys,b,3)&&api.pool_compilations()==generated+2,
+        "expired weak code handle not reclaimed");
+    std::cout<<"PASS: shared native code across distinct PCs, relative loads, independent invalidation and weak lifetime\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -853,6 +886,7 @@ int main(int argc,char** argv){
         test_deferred_device_stop(api);
         test_native_only_guard();
         test_dispatch_aliases(api);
+        test_code_pool(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
