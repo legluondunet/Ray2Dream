@@ -89,7 +89,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo +stable rustc --release --manifest-path experiments/cranelift/Cargo.toml --lib -- --print native-static-libs 2>&1 | tee rust-static-libs.txt
-          python experiments/cranelift/license_inventory.py cargo-metadata.json > dependency-licenses.txt
+          python experiments/cranelift/license_inventory.py cargo-metadata.json dependency-notices > dependency-licenses.txt
+          cargo +stable tree --locked --manifest-path experiments/cranelift/Cargo.toml --edges normal,build > cargo-tree.txt
           cat dependency-licenses.txt
           native_libs=$(python -c 'import re; from pathlib import Path; s=Path("rust-static-libs.txt").read_text(); m=re.findall(r"native-static-libs: ([^\r\n]+)",s); assert m,"rustc did not report native libraries"; print(";".join(m[-1].split()))')
           echo "RUST_NATIVE_LIBS=$native_libs" >> "$GITHUB_ENV"
@@ -178,6 +179,8 @@ jobs:
             -DSDL_TEST_LIBRARY=OFF -DSDL_INSTALL=ON -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-install"
           cmake --build "$RUNNER_TEMP/sdl-build" --parallel 3
           cmake --install "$RUNNER_TEMP/sdl-build"
+          mkdir -p dependency-notices/SDL3-3.4.18
+          cp "$RUNNER_TEMP/sdl-source/LICENSE.txt" dependency-notices/SDL3-3.4.18/
       - name: Linux graphical frontend and software Vulkan probe
         if: runner.os == 'Linux'
         shell: bash
@@ -212,6 +215,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --install $build --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dependency-notices/SDL3-3.4.18 | Out-Null
+          Copy-Item (Join-Path $src 'LICENSE.txt') dependency-notices/SDL3-3.4.18/
           $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
           if (!$vcpkgRoot) { throw 'Runner vcpkg installation not found' }
           $vcpkg = Join-Path $vcpkgRoot 'vcpkg.exe'
@@ -220,6 +225,13 @@ jobs:
           $prefix = Join-Path $vcpkgRoot 'installed/x64-windows'
           if (!(Test-Path (Join-Path $prefix 'lib/vulkan-1.lib'))) { throw 'MSVC Vulkan import library missing' }
           "RAY2DREAM_VULKAN_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          foreach ($port in @('vulkan-headers','vulkan-loader')) {
+            $notice = Join-Path $prefix "share/$port/copyright"
+            if (Test-Path $notice) {
+              New-Item -ItemType Directory -Force "dependency-notices/$port" | Out-Null
+              Copy-Item $notice "dependency-notices/$port/copyright"
+            } else { Write-Warning "Review missing notice for $port" }
+          }
       - name: Windows graphical frontend (MSVC)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -239,6 +251,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Graphical build synthetic runtime failed' }
           'PASS: static SDL3 and Rust graphical frontend linked (Windows)' | Tee-Object -FilePath probe-report.txt -Append
       - name: Upload experiment results (no combined binary pending license review)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Cranelift-report-${{ matrix.platform }}
@@ -247,10 +260,12 @@ jobs:
             experiments/cranelift/Cargo.lock
             cargo-metadata.json
             dependency-licenses.txt
+            dependency-notices/
+            cargo-tree.txt
             rust-static-libs.txt
             static-dependencies.txt
             frontend-help.txt
             frontend-dependencies.txt
             frontend-vulkan.txt
           retention-days: 3
-          if-no-files-found: error
+          if-no-files-found: warn
