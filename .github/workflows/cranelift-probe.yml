@@ -89,7 +89,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo +1.100.1 rustc --locked --release --manifest-path experiments/cranelift/Cargo.toml --lib -- --print native-static-libs 2>&1 | tee rust-static-libs.txt
-          python experiments/cranelift/license_inventory.py cargo-metadata.json dependency-notices > dependency-licenses.txt
+          cargo +1.100.1 tree --locked --manifest-path experiments/cranelift/Cargo.toml --edges normal,build --prefix none --format '{p}' > cargo-host-packages.txt
+          python experiments/cranelift/license_inventory.py cargo-metadata.json dependency-notices cargo-host-packages.txt > dependency-licenses.txt
           cargo +1.100.1 tree --locked --manifest-path experiments/cranelift/Cargo.toml --edges normal,build > cargo-tree.txt
           cat dependency-licenses.txt
           native_libs=$(python -c 'import re; from pathlib import Path; s=Path("rust-static-libs.txt").read_text(); m=re.findall(r"native-static-libs: ([^\r\n]+)",s); assert m,"rustc did not report native libraries"; print(";".join(m[-1].split()))')
@@ -279,6 +280,7 @@ jobs:
             dependency-licenses.txt
             dependency-notices/
             cargo-tree.txt
+            cargo-host-packages.txt
             rust-static-libs.txt
             static-dependencies.txt
             frontend-help.txt

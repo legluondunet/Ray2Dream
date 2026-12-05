@@ -219,3 +219,7 @@ The graphical native session no longer has the unconditional 256-slice cutoff. H
 ## Prototype 56: upstream notice provenance
 
 Adds unmodified upstream release notices for four packages without root license files in the Cargo archive, and checks their exact source revision against Cargo VCS metadata before attaching them to reports. A revision mismatch remains explicitly unresolved. r-efi's AUTHORS declaration still needs the applicable full license text and the final linked dependency review. No combined binary is released.
+
+## Prototype 57: target-aware licensing inventory
+
+CI now emits a machine-readable Cargo host dependency list and separately identifies missing notices in the host normal/build closure and packages resolved only for other targets. The prior Linux Cargo tree contained the three Wasmtime-related packages but not r-efi. The host list is not proof of object-file linkage and includes build-time packages. r-efi's upstream AUTHORS file includes the MIT grant and copyright notices; this corrects the preliminary Prototype 56 wording. The project still needs a corresponding-source distribution plan and final review of native dependencies before a combined binary is released.

@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import pathlib
+import re
 import sys
 
 # Exact upstream release notices, stored with their original attribution.
@@ -18,13 +19,27 @@ UPSTREAM = {
 
 metadata = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
 packages = sorted(metadata['packages'], key=lambda p: (p['name'], p['version']))
+host_packages = None
+if len(sys.argv) > 3:
+    host_packages = set()
+    for line in pathlib.Path(sys.argv[3]).read_text(encoding='utf-8-sig').splitlines():
+        match = re.match(r'^([A-Za-z0-9_-]+) v(\S+)', line.strip())
+        if match:
+            host_packages.add(match.groups())
+        elif line.strip() not in ('', '[build-dependencies]'):
+            raise ValueError(f'Unrecognized host dependency row: {line!r}')
+    known = {(p['name'], p['version']) for p in packages}
+    if not host_packages or not host_packages <= known:
+        raise ValueError(f'Invalid host package inventory: {host_packages - known}')
+    print(f'{len(host_packages)} host normal/build dependency packages (not a linked-object proof)')
 counts = collections.Counter(p.get('license') or 'REVIEW: no declared license' for p in packages)
 print(f'{len(packages)} resolved packages (all metadata platforms and build dependencies)')
 for license, count in sorted(counts.items()):
     print(f'{count:3}  {license}')
 print('\nExact package/version/declared license:')
 for p in packages:
-    print(f"{p['name']} {p['version']}  {p.get('license') or 'REVIEW'}")
+    print(f"{p['name']} {p['version']}  {p.get('license') or 'REVIEW'}" +
+          (f"  [{'HOST' if (p['name'], p['version']) in host_packages else 'OTHER TARGET'}]" if host_packages is not None else ''))
 print('\nInventory only: inspect upstream license texts, selected alternatives, actual linked code, and notices before distributing a combined binary.')
 
 # Preserve the actual upstream notices, not only the SPDX declarations. This
@@ -33,6 +48,8 @@ if len(sys.argv) > 2:
     destination = pathlib.Path(sys.argv[2])
     destination.mkdir(parents=True, exist_ok=True)
     total_bytes = 0
+    missing_host = []
+    missing_other = []
     print('\nCollected package license and notice files:')
     for p in packages:
         # Project source is covered by the repository's root LICENSE; collect
@@ -91,4 +108,13 @@ if len(sys.argv) > 2:
                     print(f'REVIEW {p["name"]}: upstream revision differs or unavailable; actual={actual} expected={revision}')
             if not count:
                 print(f'REVIEW {p["name"]} {p["version"]}: no root notice collected')
+                identifier = f"{p['name']} {p['version']}"
+                if host_packages is None or (p['name'], p['version']) in host_packages:
+                    missing_host.append(identifier)
+                else:
+                    missing_other.append(identifier)
     print(f'Collected {total_bytes} bytes. Missing or embedded notices require manual review.')
+
+    print('Host missing notices: ' + (', '.join(missing_host) or 'none collected as missing'))
+    print('Other-target missing notices: ' + (', '.join(missing_other) or 'none collected as missing'))
+    print('A notice collection is not proof of GPL compliance, source completeness or exact binary linkage.')
