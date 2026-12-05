@@ -723,6 +723,53 @@ static void test_native_only_guard(){
     std::cout<<"PASS: native-only runtime rejects unexpected legacy calls and resumes\n";
 }
 
+static void test_dispatch_aliases(Api& api){
+    constexpr uint32_t pc=0x8c010000,reloc=0x8c000600;
+    constexpr uint16_t words[]={0x410b,0x0009,0x7002,0xa000,0x0009};
+    constexpr uint16_t routine[]={0x7005,0x000b,0x0009};
+    System sys;sys.install();hle::Bios bios(sys);bios.install();
+    for(size_t i=0;i<std::size(words);++i)sys.memory.write16(pc+2*i,words[i]);
+    for(size_t i=0;i<std::size(routine);++i)sys.memory.write16(reloc+2*i,routine[i]);
+    MultiPlan plan(api);
+    plan.add_range(pc,std::size(words),32);plan.add_range(reloc,std::size(routine),16);
+    plan.prepare(sys,pc,{pc});
+    const std::array<uint32_t,3> segments={0,0x80000000u,0xa0000000u};
+    for(auto caller:segments)for(auto callee:segments){
+        auto init=[&]{
+            auto& c=sys.ctx;c.pc=(pc&0x1fffffffu)|caller;c.pr=0;c.r[0]=0;
+            c.r[1]=(reloc&0x1fffffffu)|callee;c.cycles=0;
+            c.next_event=std::numeric_limits<uint64_t>::max();
+        };
+        init();
+        const uint32_t end=sys.ctx.pc+sizeof(words);
+        auto result=plan.run(sys,end,16,2,&bios);
+        require(result.stop==MultiPlan::Stop::ReachedEnd&&result.blocks==3&&sys.ctx.r[0]==7&&
+            sys.ctx.pc==end&&sys.ctx.pr==end-6,"guest alias PC/PR");
+        const auto expected=pack(sys.ctx);
+        init();
+        devinterp::Options opts;opts.call_translated=false;opts.max_instructions=8;
+        devinterp::Stats stats;
+        auto ref=devinterp::run(sys.ctx,sys.memory,0xffffffffu,opts,&stats);
+        require(ref==devinterp::Stop::StepLimit&&stats.instructions==8&&sys.ctx.pc==end,"alias oracle stop");
+        const auto actual=pack(sys.ctx);
+        for(unsigned i=0;i<70;++i)require(actual.regs[i]==expected.regs[i],"alias oracle register");
+        require(actual.cycles==expected.cycles,"alias oracle cycles");
+    }
+    require(plan.compilations()==3,"RAM aliases recompiled");
+    for(auto segment:segments){
+        sys.ctx.pc=pc;sys.ctx.r[1]=(hle::Bios::kHookSystem&0x1fffffffu)|segment;
+        sys.ctx.r[7]=3;sys.ctx.cycles=0;
+        sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+        auto r=plan.run(sys,pc+sizeof(words),16,2,&bios);
+        require(r.stop==MultiPlan::Stop::ReachedEnd&&r.services==1&&
+            sys.ctx.r[0]==hle::Bios::kSysInfoBlock+2,"aliased BIOS service");
+    }
+    sys.ctx.pc=0xec010000;
+    require(plan.run(sys,pc+sizeof(words),16,2,&bios).stop==MultiPlan::Stop::Missing,
+        "P4 address incorrectly aliased");
+    std::cout<<"PASS: nine guest RAM alias pairs, three BIOS aliases, native code reuse and preserved architectural PC/PR\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -805,6 +852,7 @@ int main(int argc,char** argv){
         test_boot_metadata(api);
         test_deferred_device_stop(api);
         test_native_only_guard();
+        test_dispatch_aliases(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

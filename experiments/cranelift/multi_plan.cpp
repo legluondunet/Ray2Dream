@@ -15,6 +15,7 @@ void MultiPlan::add_range(uint32_t base,size_t count,size_t limit){
     regions_.push_back(std::make_unique<Region>(api_,base,count,limit));
 }
 MultiPlan::Region* MultiPlan::find(uint32_t pc)const noexcept{
+    pc=canonical_ram_pc(pc);
     for(const auto& r:regions_)if(r->contains(pc))return r.get();
     return nullptr;
 }
@@ -39,7 +40,8 @@ MultiPlan::Result MultiPlan::run(System& sys,uint32_t end,size_t budget,size_t d
         // HLE may be reached exactly at a budget boundary. Resume through an
         // existing plan so the BIOS service follows the same dispatch rules.
         Region* r=nullptr;
-        if(pc>=hle::Bios::kHookSystem&&pc<=hle::Bios::kHookGd2){
+        const auto key=canonical_ram_pc(pc);
+        if(key>=hle::Bios::kHookSystem&&key<=hle::Bios::kHookGd2){
             if(!bios)return stop(Stop::Missing);
             for(const auto& candidate:regions_)if(candidate->prepared){r=candidate.get();break;}
         }else r=find(pc);
@@ -47,7 +49,7 @@ MultiPlan::Result MultiPlan::run(System& sys,uint32_t end,size_t budget,size_t d
         if(!r->prepared){
             if(discoveries==discovery_budget)return stop(Stop::DiscoveryLimit);
             ++discoveries;
-            try{prepare(sys,r->base,{pc});}
+            try{prepare(sys,r->base,{key});}
             catch(const std::runtime_error&){return stop(Stop::DiscoveryRejected);}
         }
         auto result=r->plan.run_resolving(sys,end,budget-blocks-services,

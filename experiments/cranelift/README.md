@@ -159,3 +159,7 @@ The existing runtime throws typed C++ stop events when a diagnostic limit or win
 ## Prototype 41: full existing device-runtime build, headless only
 
 Adds a separate experimental `ray2dream-cranelift-boot` target compiling the existing Test 56 boot/device code with the statically linked Rust backend and verified original CHD reader, with no generated game C++ or precompiled game code. The legacy translation table is not required for the initial entry. It uses bounded native dispatch slices and resumes nonlocal returns; unexpected legacy guest-call/resume paths reject interpreter fallback. CI compiles this target and checks `--help` and invalid-disc rejection only. Renderer, audio output, persistent savestates and binary distribution remain disabled in this target, and no real game is executed by CI. The old boot path remains the default without the new compile definition. Main remains unchanged.
+
+## Prototype 42: direct-mapped RAM execution aliases
+
+The dispatcher now normalizes supported 0x0C/0x8C/0xAC main-RAM addresses only when selecting or discovering a compiled block. Architectural PC, PR and PC-relative semantics are not rewritten; the same native code is reusable across aliases. The six BIOS HLE points are likewise recognized through these aliases. Synthetic tests compare all nine caller/callee alias pairs with the interpreter and reject a P4 address. This is not a general MMU/TLB implementation or a claim that arbitrary mirrored RAM ranges are executable.

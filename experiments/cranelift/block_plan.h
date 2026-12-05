@@ -7,6 +7,16 @@
 namespace dream::hle { class Bios; }
 
 namespace ray2dream::cranelift {
+// Supported direct-mapped SH-4 main RAM aliases. Preserve the architectural PC/PR;
+// this canonicalizes only plan keys and never translates arbitrary MMU addresses.
+inline uint32_t canonical_ram_pc(uint32_t pc) noexcept{
+    const uint32_t segment=pc&0xe0000000u;
+    if(segment!=0&&segment!=0x80000000u&&segment!=0xa0000000u)return pc;
+    const uint32_t phys=pc&0x1fffffffu;
+    if(phys>=0x0c000000u&&phys<0x0c000000u+mem::DcMemory::kRamSize)
+        return phys|0x80000000u;
+    return pc;
+}
 // Experimental RAM block plan with explicit or static discovery preparation. No disk cache.
 // The caller owns Api and must keep it alive longer than the plan.
 class BlockPlan {

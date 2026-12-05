@@ -85,7 +85,7 @@ static bool dispatch_bios(System& sys,hle::Bios& bios){
     auto& c=sys.ctx;
     auto& m=sys.memory;
     using B=hle::Bios;
-    switch(c.pc){
+    switch(canonical_ram_pc(c.pc)){
     case B::kHookSystem:bios.sys_system(c,m);break;
     case B::kHookFont:bios.sys_font(c,m);break;
     case B::kHookFlash:bios.sys_flashrom(c,m);break;
@@ -108,15 +108,16 @@ BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget,hle::Bio
         if(sys.ctx.cycles>=sys.ctx.next_event)sys.on_poll(sys.ctx,sys.memory);
         if(sys.ctx.pc==end)return stop(Stop::ReachedEnd);
         // BIOS pseudo-addresses are never translated as RAM, even if they fall in the image.
-        if(sys.ctx.pc>=hle::Bios::kHookSystem&&sys.ctx.pc<=hle::Bios::kHookGd2&&!(sys.ctx.pc&1u)){
+        const auto key=canonical_ram_pc(sys.ctx.pc);
+        if(key>=hle::Bios::kHookSystem&&key<=hle::Bios::kHookGd2&&!(key&1u)){
             if(!bios||!dispatch_bios(sys,*bios))return stop(Stop::Missing);
             ++services;
             continue;
         }
-        auto it=entries_.find(sys.ctx.pc);
+        auto it=entries_.find(key);
         if(it==entries_.end())return stop(Stop::Missing);
         std::vector<uint16_t> current;
-        if(!snapshot(sys,sys.ctx.pc,it->second.words.size(),current)||current!=it->second.words){
+        if(!snapshot(sys,key,it->second.words.size(),current)||current!=it->second.words){
             entries_.erase(it);
             return stop(Stop::Changed);
         }
@@ -135,7 +136,7 @@ BlockPlan::Result BlockPlan::run_resolving(System& sys,uint32_t end,size_t budge
         services+=result.services;result.services=services;
         result.discoveries=attempted;
         if(result.stop!=Stop::Missing)return result;
-        const auto pc=sys.ctx.pc;
+        const auto pc=canonical_ram_pc(sys.ctx.pc);
         if(pc>=hle::Bios::kHookSystem&&pc<=hle::Bios::kHookGd2)return result;
         if(!image_count_||(pc&1u)||pc<image_base_||
             uint64_t(pc-image_base_)/2>=image_count_)return result;
