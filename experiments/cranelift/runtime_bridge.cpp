@@ -639,6 +639,50 @@ static void test_relocated_irq(Api& api){
     std::cout<<"PASS: native IRQ in separate vector RAM range, RTE and task-switch resume\n";
 }
 
+static void test_boot_metadata(Api& api){
+    constexpr uint32_t base=0x8c010000,link=0x0c010000,reloc=0x8c000600;
+    // Main entry returns; extra seed reaches a separate routine. The relocation
+    // source contains code but is not eagerly copied into the destination.
+    constexpr uint16_t words[]={0xe003,0x000b,0x0009,0xffff,0x7005,0x000b,0x0009};
+    std::array<char,sizeof(words)> bytes{};
+    for(size_t i=0;i<std::size(words);++i){
+        bytes[2*i]=char(words[i]&0xff);bytes[2*i+1]=char(words[i]>>8);
+    }
+    System sys;sys.install();hle::Bios bios(sys);
+    auto image=load_boot_image(sys,bios,bytes,base,base);
+    dream::translator::GameConfig cfg;
+    cfg.load_address=cfg.entry=base;cfg.link_address=link;
+    cfg.extra_functions={link+8,link+8};
+    cfg.relocations={{link+8,6,reloc,{reloc}}};
+    const auto config=boot_plan_config(cfg,image);
+    require(config.seeds==std::vector<uint32_t>{base,base+8}&&
+        config.relocations.size()==1&&config.relocations[0].base==reloc&&
+        config.relocations[0].words==3,"edition metadata mapping");
+    MultiPlan plan(api);
+    const auto original_ram=sys.memory.read32(reloc);
+    prepare_boot_plan(plan,sys,image,config);
+    require(plan.compilations()==2&&sys.memory.read32(reloc)==original_ram,
+        "relocation copied or compiled prematurely");
+    auto result=plan.run(sys,sys.ctx.pr,8,2,&bios);
+    require(result.stop==MultiPlan::Stop::ReachedEnd&&sys.ctx.r[0]==3,"boot metadata entry");
+    for(unsigned kind=0;kind<6;++kind){
+        auto bad=cfg;
+        switch(kind){
+        case 0:bad.extra_functions={link+sizeof(words)};break;
+        case 1:bad.relocations[0].source=link+sizeof(words);break;
+        case 2:bad.relocations[0].dest=base;break;
+        case 3:bad.relocations[0].entries={reloc+6};break;
+        case 4:bad.relocations.push_back(bad.relocations[0]);break;
+        case 5:bad.relocations[0].dest=hle::Bios::kHookSystem;
+               bad.relocations[0].entries={hle::Bios::kHookSystem};break;
+        }
+        bool rejected=false;
+        try{(void)boot_plan_config(bad,image);}catch(const std::runtime_error&){rejected=true;}
+        require(rejected,"invalid edition metadata accepted");
+    }
+    std::cout<<"PASS: edition link/load seed mapping, deferred relocation regions and metadata guards\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -714,6 +758,7 @@ int main(int argc,char** argv){
         test_boot_image(api);
         test_relocated_code(api);
         test_relocated_irq(api);
+        test_boot_metadata(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
