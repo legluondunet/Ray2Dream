@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FPU subset: PR/SZ/FR modes, default host FP environment.
+// FPU subset: PR/SZ/FR plus RM/DN host controls; exception flags remain unsupported.
 // Not a complete SH-4 exception/rounding/bank implementation.
 use super::{get,put,Machine,T};
 use cranelift_frontend::FunctionBuilder;
@@ -11,7 +11,7 @@ const XF:usize=37;
 const PR_MODE:i64=1<<19;
 pub(super) const SZ_MODE:i64=1<<20;
 pub(super) const FR_MODE:i64=1<<21;
-const MODE_MASK:i64=PR_MODE|SZ_MODE|FR_MODE;
+const MODE_MASK:i64=PR_MODE|SZ_MODE|FR_MODE|3|(1<<18);
 #[derive(Clone,Copy,Debug)]
 pub(super) enum Op{Add,Sub,Mul,Div,Eq,Gt,Mov,Neg,Abs,Sqrt,Zero,One,Sts,Lds,Float,Trc,Ipr,Trv,CnvSd,CnvDs,Rsqrt}
 pub(super) fn decode(w:u16)->Result<Op,String>{

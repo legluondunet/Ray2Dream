@@ -32,9 +32,15 @@ type Read=unsafe extern "C" fn(*mut Machine,u32,u32)->u32;
 type Write=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
 type Service=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
 type Native=unsafe extern "C" fn(*mut Machine,Read,Write,Service);
+// Every entry is bracketed, including synthetic tests, cached blocks and the C bridge.
+unsafe fn invoke_native(f:Native,p:*mut Machine,read:Read,write:Write,service:Service){
+    let _guard=host_fp::Guard::enter(unsafe{(*p).regs[fpu::FPSCR]});
+    unsafe{f(p,read,write,service);}
+}
 mod aot;
 mod dispatch;
 mod fpu;
+mod host_fp;
 fn ram_offset(addr:u32,width:u32)->Option<usize>{
     if !matches!(width,1|2|4){return None;}
     let offset=addr.checked_sub(RAM_BASE)? as usize;
@@ -58,6 +64,7 @@ unsafe extern "C" fn ram_write(p:*mut Machine,addr:u32,width:u32,val:u32){
 unsafe extern "C" fn ram_service(p:*mut Machine,op:u32,n:u32,m:u32){
     let s=unsafe{&mut *p};
     if n>=16||m>=16{ s.fault=5;return; }
+    if op==2{host_fp::apply(s.regs[fpu::FPSCR]);return;}
     if op==0{
         let n=n as usize;let m=m as usize;
         let a=f32::from_bits(s.regs[fpu::FR]);
@@ -422,6 +429,11 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
                     raw
                 }else{a};
                 fpu::set_mode(&mut b,p,value,fault_exit);
+                // LDS FPSCR may change the host rounding/flush mode within this block.
+                let service=b.ins().iconst(types::I32,2);
+                let zero=b.ins().iconst(types::I32,0);
+                b.ins().call_indirect(wr,service_ptr,&[p,service,zero,zero]);
+                check_fault(&mut b,p,fault_exit);
                 if stack{
                     let next=b.ins().iadd_imm(a,4);
                     put(&mut b,p,n,next);
@@ -935,7 +947,7 @@ fn parse_ram(s:&str)->Result<Ram,Box<dyn std::error::Error>>{
 }
 fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
     let source=std::fs::read_to_string(path)?;
-    if source.len()>128*1024*1024 { return Err("oracle file too large".into()); }
+    if source.len()>160*1024*1024 { return Err("oracle file too large".into()); }
     let mut cases=Vec::new();
     for line in source.lines() {
         let mut it=line.split_whitespace();
@@ -955,7 +967,7 @@ fn parse(path: &str) -> Result<Vec<Case>,Box<dyn std::error::Error>> {
         if it.next().is_some() || input[16]>1 || expected[16]>1 { return Err("invalid oracle row".into()); }
         cases.push(Case{words,input,expected,cycles_in,cycles_out,ram_in,ram_out});
     }
-    if cases.is_empty() || cases.len()>120_000 { return Err("invalid oracle count".into()); }
+    if cases.is_empty() || cases.len()>130_000 { return Err("invalid oracle count".into()); }
     Ok(cases)
 }
 fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
@@ -975,10 +987,12 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     module.finalize_definitions()?;
     println!("Compiled {} unique blocks in {:.3} ms", ids.len(),start.elapsed().as_secs_f64()*1000.);
     let start=Instant::now();
+    let host_before=host_fp::controls();
     for (i,c) in cases.iter().enumerate() {
         let mut state=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in};
         let f:Native=unsafe { std::mem::transmute(module.get_finalized_function(ids[&c.words])) };
-        unsafe{f(&mut state,ram_read,ram_write,ram_service);}
+        unsafe{invoke_native(f,&mut state,ram_read,ram_write,ram_service);}
+        if host_fp::controls()!=host_before{return Err("host floating-point controls leaked".into());}
         if state.regs!=c.expected || state.ram!=c.ram_out || state.cycles!=c.cycles_out || state.fault!=0{
             return Err(format!("case {i} words {:04x?}: got {:08x?}, expected {:08x?}, RAM match={}, cycles={}/{}, fault={}",c.words,state.regs,c.expected,state.ram==c.ram_out,state.cycles,c.cycles_out,state.fault).into());
         }
@@ -990,7 +1004,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
             let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
             s.regs[reg]=addr;
             let before=s.regs;
-            unsafe{f(&mut s,ram_read,ram_write,ram_service);}
+            unsafe{invoke_native(f,&mut s,ram_read,ram_write,ram_service);}
             if s.fault!=1 || s.regs!=before || s.ram!=[0xa5;RAM_SIZE] || s.cycles!=1{
                 return Err("invalid guest memory access did not stop block safely".into());
             }
@@ -998,11 +1012,11 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     }
     println!("PASS: 10 out-of-range RAM accesses stopped without writeback or subsequent instruction");
     let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(fp_guard))};
-    for mode in [1,2,3,1<<18,1<<19,1<<2,1<<22,(1<<19)|(1<<18)]{
+    for mode in [1<<2,1<<3,1<<4,1<<5,1<<6,1<<7,1<<22,1<<19]{
         let mut s=Machine{regs:[0;STATE_WORDS],ram:[0;RAM_SIZE],fault:0,cycles:0};
         s.regs[fpu::FPSCR]=mode;s.regs[fpu::FR+1]=1.0f32.to_bits();s.regs[fpu::FR+2]=2.0f32.to_bits();
         let before=s.regs;
-        unsafe{f(&mut s,ram_read,ram_write,ram_service);}
+        unsafe{invoke_native(f,&mut s,ram_read,ram_write,ram_service);}
         if s.fault!=2||s.regs!=before||s.cycles!=1{return Err("unsupported FPU mode did not stop safely".into());}
     }
     println!("PASS: 8 unsupported FPSCR modes or odd-register double operations stopped safely");
@@ -1011,7 +1025,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
         let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
         s.regs[1]=addr;
         let before=s.regs;
-        unsafe{f(&mut s,ram_read,ram_write,ram_service);}
+        unsafe{invoke_native(f,&mut s,ram_read,ram_write,ram_service);}
         if s.fault!=3||s.regs!=before||s.ram!=[0xa5;RAM_SIZE]||s.cycles!=1{
             return Err("unimplemented store-queue PREF did not stop safely".into());
         }

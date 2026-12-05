@@ -68,7 +68,7 @@ struct Api {
         compile=symbol<decltype(compile)>("ray2dream_bridge_compile");
         execute=symbol<decltype(execute)>("ray2dream_bridge_execute");
         free_code=symbol<decltype(free_code)>("ray2dream_bridge_free");
-        if(abi()!=3||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
+        if(abi()!=4||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
     }
     ~Api(){
 #ifdef _WIN32
@@ -81,6 +81,7 @@ struct Api {
 static void cpu_service(NativeState* s,uint32_t op,uint32_t n,uint32_t m) noexcept{
     if(n>=16||m>=16){s->fault=5;return;}
     try{
+        if(op==2){dream::fenv::apply(dream::fenv::from_fpscr(s->regs[36]));return;}
         if(op==0){
             auto a=std::bit_cast<float>(s->regs[19]);
             auto b=std::bit_cast<float>(s->regs[19+m]);
@@ -211,7 +212,7 @@ static void test_store_queue(Api& api){
 static int execute_live(Api& api,const void* code,System& sys){
     Frame f{pack(sys.ctx),&sys.memory,&sys.ctx};
     int status=api.execute(code,&f.state,read_bus,write_bus,cpu_service);
-    if(status==0)unpack(f.state,sys.ctx);
+    if(status==0){unpack(f.state,sys.ctx);dream::fenv::apply(dream::fenv::from_fpscr(sys.ctx.fpscr));}
     return status;
 }
 struct ClockDevice final:mem::MmioHandler{
@@ -337,6 +338,31 @@ static void test_fpu_services(Api& api){
     std::cout<<"PASS: 65536 FSCA angles match reference table, all eight register pairs\n";
 }
 
+static void test_reset_fpscr(Api& api){
+    constexpr uint16_t words[]={0xf123};
+    void* code=api.compile(words,1);require(code,"reset FPSCR compile");
+    mem::DcMemory ref,bus;
+    constexpr uint32_t pc=0x8c010000;
+    for(unsigned trial=0;trial<32;++trial){
+        sh4::Ctx ctx{};ctx.pc=pc;ctx.fpscr=dream::fenv::kKatanaDefaultFpscr;
+        ctx.fr[1]=std::bit_cast<float>(0x3f800001u+trial);ctx.fr[2]=3.0f;
+        ctx.next_event=std::numeric_limits<uint64_t>::max();
+        ref.write16(pc,words[0]);Frame frame{pack(ctx),&bus};
+        dream::fenv::apply(dream::fenv::from_fpscr(ctx.fpscr));
+        devinterp::Options opts;opts.call_translated=false;opts.max_instructions=1;
+        devinterp::Stats stats;
+        require(devinterp::run(ctx,ref,pc+0x100,opts,&stats)==devinterp::Stop::StepLimit,"reset FPSCR oracle");
+        dream::fenv::reset_host();auto before=dream::fenv::current();
+        require(api.execute(code,&frame.state,read_bus,write_bus,cpu_service)==0,"reset FPSCR native");
+        require(dream::fenv::current()==before,"host FP mode leaked through bridge");
+        auto expected=pack(ctx);
+        for(unsigned i=0;i<71;++i)require(frame.state.regs[i]==expected.regs[i],"reset FPSCR mismatch");
+        require(frame.state.cycles==expected.cycles,"reset FPSCR cycles");
+    }
+    api.free_code(code);
+    std::cout<<"PASS: 32 Katana reset FPSCR comparisons, host rounding mode restored\n";
+}
+
 int main(int argc,char** argv){
     try{
         require(argc==2,"usage: runtime-bridge-test <shared-library>");
@@ -390,6 +416,7 @@ int main(int argc,char** argv){
         test_clock(api);
         test_irq_boundary(api);
         test_fpu_services(api);
+        test_reset_fpscr(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

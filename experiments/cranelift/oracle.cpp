@@ -2,6 +2,7 @@
 // Real Dream-Recomp interpreter oracle, only synthetic SH-4 words.
 #include "dream/runtime/devinterp/interpreter.h"
 #include "dream/translator/sh4/decoder.h"
+#include "dream/runtime/fenv.h"
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -175,7 +176,18 @@ int main(int argc,char** argv) {
     for(uint16_t pair:{0x0000,0x0010,0x0100,0x0110,0x0120,0x0210,0x0f00,0x00f0,0x0ff0,0x0f10,0x0170,0x0710})
         blocks.push_back({uint16_t(0xf00e|pair)});
     blocks.push_back({0xf12e,0xf21e,0xf00e});
-    // 841 existing + 13 fused multiply-add blocks.
+    const size_t fenv_blocks=blocks.size();
+    for(uint16_t word:{0xf000,0xf001,0xf002,0xf003})
+        for(uint16_t pair:{0x0120,0x0210})blocks.push_back({uint16_t(word|pair)});
+    for(uint16_t word:{0xf06d,0xf02d,0xf03d})
+        for(uint16_t n:{1,2})blocks.push_back({uint16_t(word|(n<<8))});
+    blocks.push_back({0x416a,0xf123,0x426a,0xf123});
+    blocks.push_back({0x4166,0xf123,0x0009});
+    blocks.push_back({0x416a,0xf120,0xf123});
+    const size_t fenv_double=blocks.size();
+    for(uint16_t word:{0xf000,0xf001,0xf002,0xf003})blocks.push_back({uint16_t(word|0x0240)});
+    blocks.push_back({0xf26d});
+    // 854 existing + 22 rounding/denormal blocks.
     constexpr float finite[]={-128.0f,-3.25f,-1.0f,-0.5f,0.5f,1.0f,3.25f,128.0f};
     constexpr uint32_t special[]={0,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc54321u};
     auto put_fp=[](std::ostream& dst,const sh4::Ctx& c){
@@ -477,7 +489,7 @@ int main(int argc,char** argv) {
                     if((c.r[n]&0xfc000000u)==0xe0000000u)c.r[n]^=0x04000000u;
                 }
             }
-            if(block>=fmac_blocks){
+            if(block>=fmac_blocks && block<fenv_blocks){
                 c.fpscr=(trial&1?sh4::FPSCR_SZ:0)|(trial&2?sh4::FPSCR_FR:0);
                 for(unsigned j=0;j<16;++j){
                     c.fr[j]=trial<64?finite[(trial+j)%8]:std::bit_cast<float>(0x3f000000u|(random()&0x807fffffu));
@@ -491,6 +503,30 @@ int main(int argc,char** argv) {
                     }
                 }
             }
+            if(block>=fenv_blocks){
+                c.fpscr=(trial&3)|((trial&4)?sh4::FPSCR_DN:0);
+                constexpr uint32_t bits[]={0x3f800001u,0x3f7fffffu,0x00800000u,1,0x80000001u,0x007fffffu,0x3eaaaaabu,0xbf800001u};
+                for(unsigned j=0;j<16;++j)c.fr[j]=std::bit_cast<float>(bits[(trial/8+j)%8]);
+                c.fpul=trial&8?0x01000001u:0xfeffffffu;
+                const uint16_t w=words[0],low=w&0xf00f,kind=w&0xf0ff;
+                const unsigned n=(w>>8)&15,m=(w>>4)&15;
+                if(block>=fenv_double){
+                    c.fpscr|=sh4::FPSCR_PR;
+                    constexpr uint64_t db[]={0x3ff0000000000001ull,0x3fefffffffffffffull,0x0010000000000000ull,1ull,0x000fffffffffffffull,0x3fd5555555555555ull};
+                    auto put=[&](unsigned idx,uint64_t v){c.fr[idx]=std::bit_cast<float>(uint32_t(v>>32));c.fr[idx+1]=std::bit_cast<float>(uint32_t(v));};
+                    put(2,db[(trial/8)%6]);put(4,0x4008000000000000ull);
+                }else if(words.size()>1){
+                    c.r[1]=((trial+1)&3)|((trial&8)?sh4::FPSCR_DN:0);
+                    c.r[2]=((trial+2)&3)|((trial&16)?sh4::FPSCR_DN:0);
+                    c.fr[1]=std::bit_cast<float>(bits[(trial/8)%8]);c.fr[2]=3.0f;
+                    if(kind==0x4066){
+                        uint32_t mode=c.r[1];c.r[1]=data_base+4*(trial%16);mem.write32(c.r[1],mode);
+                        for(unsigned k=0;k<ram.size();++k)ram[k]=mem.read8(data_base+k);
+                    }
+                }else if(low==0xf003)c.fr[m]=3.0f;
+                else if(kind==0xf06d)c.fr[n]=std::bit_cast<float>(bits[(trial/8)%8]&0x7fffffffu);
+            }
+            dream::fenv::apply(dream::fenv::from_fpscr(c.fpscr));
             auto before=c;
             devinterp::Options opts;
             opts.call_translated=false;
@@ -498,6 +534,7 @@ int main(int argc,char** argv) {
             opts.max_instructions=words.size();
             devinterp::Stats stats;
             const auto stop=devinterp::run(c,mem,0x8c030000,opts,&stats);
+            dream::fenv::reset_host();
             if(stop!=devinterp::Stop::StepLimit || stats.instructions!=words.size() ||
                ((block<flow_blocks||block>=fpu_blocks) && c.pc!=before.pc+uint32_t(words.size()*2)) ||
                c.cycles<before.cycles+words.size() || c.cycles>before.cycles+words.size()+1 || stats.native_calls!=0) {
@@ -518,7 +555,7 @@ int main(int argc,char** argv) {
             ++count;
         }
     }
-    if(count!=854*128) { std::cerr<<"Unexpected reference count\n";return 1; }
+    if(count!=876*128) { std::cerr<<"Unexpected reference count\n";return 1; }
     std::cout<<"Generated "<<count<<" interpreter reference cases\n";
     if(!out)return 1;
     std::ofstream programs(argv[2]);
