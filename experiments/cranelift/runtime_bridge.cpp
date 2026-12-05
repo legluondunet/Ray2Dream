@@ -324,8 +324,10 @@ static void test_block_plan(Api& api){
     init(sys);sys.ctx.r[0]=0;sys.ctx.r[1]=0;sys.ctx.pr=0;sys.ctx.t=0;sys.ctx.cycles=0;
     devinterp::Options opts;opts.call_translated=false;opts.max_instructions=18;
     devinterp::Stats stats;
-    auto stop=devinterp::run(sys.ctx,sys.memory,end,opts,&stats);
-    require((stop==devinterp::Stop::Returned||stop==devinterp::Stop::StepLimit)&&sys.ctx.pc==end,"plan oracle stop");
+    // The reference returns before assigning PC when a branch reaches return_to.
+    // Use an unreachable sentinel and stop after exactly the 18 guest instructions.
+    auto stop=devinterp::run(sys.ctx,sys.memory,0xffffffffu,opts,&stats);
+    require(stop==devinterp::Stop::StepLimit&&stats.instructions==18&&sys.ctx.pc==end,"plan oracle stop");
     auto actual=pack(sys.ctx);
     for(unsigned i=0;i<70;++i)require(actual.regs[i]==expected.regs[i],"plan oracle registers");
     require(actual.cycles==expected.cycles,"plan oracle cycles");
