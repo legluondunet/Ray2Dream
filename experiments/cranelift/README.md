@@ -147,3 +147,7 @@ Validates the existing per-edition link/load addresses, extra discovery seeds, a
 ## Prototype 38: bounded original-disc boot diagnostic
 
 Adds local `--probe-boot FILE` to the experimental fixture. It accepts only the existing verified original CHD editions, attaches the disc to the current BIOS HLE, initializes the Katana state and registered RAM ranges, and runs a bounded native boot slice. The diagnostic reports the stop reason, PC/PR, cycles, compiled blocks, memory faults and interrupts without saving game bytes. Nonlocal returns are reported rather than silently retried; exception callbacks are scoped and removed on exit. The synthetic metadata test now exercises the same callback lifetime. This is intentionally headless with incomplete device mapping, not a playable release. Real-disc execution is not exercised by CI and the combined binary is not distributed pending licensing review.
+
+## Prototype 39: remove unnecessary bridge compilation overhead
+
+The bridge now compiles directly to checked relocation-free bytes using a thread-local reusable Cranelift target configuration, then maps them RW-to-RX as before. It no longer serializes, hashes and decodes a temporary single-block test cache for each compilation. The existing independent AOT cache regression path is unchanged. The new self-test compares 96 direct compilations byte-for-byte against the serialized AOT output and rejects three malformed blocks. Timings are diagnostic only; no real-game startup speed claim or persistent cache trust change.

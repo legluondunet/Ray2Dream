@@ -1118,5 +1118,5 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
     if arg.as_deref()==Some("--help") {
         println!("ray2dream-cranelift-probe [--self-test | ORACLE.txt]"); return Ok(());
     }
-    match arg.as_deref() { None|Some("--self-test")=>{discovery::self_test()?;run(&self_test())}, Some(path)=>run(&parse(path)?) }
+    match arg.as_deref() { None|Some("--self-test")=>{discovery::self_test()?;aot::test_direct_bridge()?;run(&self_test())}, Some(path)=>run(&parse(path)?) }
 }

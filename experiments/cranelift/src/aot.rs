@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Test-only local AOT cache. Never use as a production loader of arbitrary executable files.
 use super::*;
-use cranelift_codegen::{Context,settings::{self,Configurable},ir::Signature};
+use cranelift_codegen::{Context,settings::{self,Configurable},ir::Signature,isa::{OwnedTargetIsa,TargetIsa}};
 use sha2::{Digest,Sha256};
 use memmap2::{Mmap,MmapMut};
 use std::io::{Cursor,Read as IoRead,Write as IoWrite};
@@ -15,26 +15,33 @@ fn read_u32(c:&mut Cursor<&[u8]>)->Result<u32,Box<dyn std::error::Error>>{
     let mut b=[0;4];c.read_exact(&mut b)?;Ok(u32::from_le_bytes(b))
 }
 fn hash(data:&[u8])->String{format!("{:x}",Sha256::digest(data))}
-fn generate(unique:&BTreeSet<Vec<u16>>)->Result<Vec<u8>,Box<dyn std::error::Error>>{
+fn make_isa()->Result<OwnedTargetIsa,Box<dyn std::error::Error>>{
     if !cfg!(target_arch="x86_64"){return Err("x86-64 only".into());}
     let mut flags=settings::builder();
     flags.set("opt_level","speed")?;
     flags.set("is_pic","true")?;
-    let isa=cranelift_native::builder().map_err(|e|e.to_string())?.finish(settings::Flags::new(flags))?;
+    Ok(cranelift_native::builder().map_err(|e|e.to_string())?.finish(settings::Flags::new(flags))?)
+}
+fn compile_bytes(isa:&dyn TargetIsa,words:&[u16])->Result<Vec<u8>,Box<dyn std::error::Error>>{
+    let mut ctx=Context::new();
+    ctx.func.signature=Signature::new(isa.default_call_conv());
+    lower(&mut ctx,words,isa.pointer_type())?;
+    let code=ctx.compile(isa,&mut Default::default()).map_err(|e|format!("{e:?}"))?;
+    if !code.buffer.relocs().is_empty(){return Err("unexpected relocation in cache block".into());}
+    let bytes=code.code_buffer();
+    if bytes.is_empty() || bytes.len()>MAX_CODE{return Err("invalid compiled code size".into());}
+    Ok(bytes.to_vec())
+}
+fn generate(unique:&BTreeSet<Vec<u16>>)->Result<Vec<u8>,Box<dyn std::error::Error>>{
+    let isa=make_isa()?;
     let mut out=tag().into_bytes();
     out.extend_from_slice(&(unique.len() as u32).to_le_bytes());
     for words in unique{
-        let mut ctx=Context::new();
-        ctx.func.signature=Signature::new(isa.default_call_conv());
-        lower(&mut ctx,words,isa.pointer_type())?;
-        let code=ctx.compile(isa.as_ref(),&mut Default::default()).map_err(|e|format!("{e:?}"))?;
-        if !code.buffer.relocs().is_empty(){return Err("unexpected relocation in cache block".into());}
-        let bytes=code.code_buffer();
-        if bytes.is_empty() || bytes.len()>MAX_CODE{return Err("invalid compiled code size".into());}
+        let bytes=compile_bytes(isa.as_ref(),words)?;
         out.extend_from_slice(&(words.len() as u32).to_le_bytes());
         for w in words{out.extend_from_slice(&w.to_le_bytes());}
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(bytes);
+        out.extend_from_slice(&bytes);
         if out.len()>MAX_FILE{return Err("cache exceeds test limit".into());}
     }
     Ok(out)
@@ -139,14 +146,41 @@ pub(super) fn reload(oracle:&str,programs:&str,path:&str,digest:&str)->Result<()
     Ok(())
 }
 
+// Direct bridge compilation needs no serialized test-cache round trip. Reuse
+// the target configuration per thread, but never share executable memory globally.
+thread_local!{
+    static BRIDGE_ISA:std::cell::RefCell<Option<OwnedTargetIsa>>=std::cell::RefCell::new(None);
+}
 pub(super) fn compile_bridge(words:&[u16])->Result<Mmap,Box<dyn std::error::Error>>{
-    let wanted=BTreeSet::from([words.to_vec()]);
-    let bytes=generate(&wanted)?;
-    let blocks=decode_cache(&bytes,&hash(&bytes),&wanted)?;
-    let code=blocks.get(words).ok_or("missing bridge block")?;
+    let code=BRIDGE_ISA.with(|slot|->Result<Vec<u8>,Box<dyn std::error::Error>>{
+        let mut isa=slot.try_borrow_mut()?;
+        if isa.is_none(){*isa=Some(make_isa()?);}
+        compile_bytes(isa.as_ref().unwrap().as_ref(),words)
+    })?;
     let mut mem=MmapMut::map_anon(code.len())?;
-    mem.copy_from_slice(code);
+    mem.copy_from_slice(&code);
     let mem=mem.make_exec()?;
     flush_code(&mem)?;
     Ok(mem)
+}
+pub(super) fn test_direct_bridge()->Result<(),Box<dyn std::error::Error>>{
+    let wanted=BTreeSet::from([vec![0xe001,0x7002,0x0009],vec![0xa000,0x0009],vec![0xf120]]);
+    let serialized=generate(&wanted)?;
+    let expected=decode_cache(&serialized,&hash(&serialized),&wanted)?;
+    let start=Instant::now();
+    for _ in 0..32{
+        for words in &wanted{
+            let code=compile_bridge(words)?;
+            if &code[..]!=expected[words].as_slice(){
+                return Err("direct bridge code differs from serialized AOT code".into());
+            }
+        }
+    }
+    if compile_bridge(&[]).is_ok()||compile_bridge(&[0xffff]).is_ok()||
+        compile_bridge(&[0xa000]).is_ok(){
+        return Err("invalid direct bridge block accepted".into());
+    }
+    println!("PASS: 96 direct bridge compilations identical to AOT output; {:.3} ms",
+        start.elapsed().as_secs_f64()*1000.);
+    Ok(())
 }
