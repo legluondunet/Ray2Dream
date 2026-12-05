@@ -164,7 +164,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y libvulkan-dev glslc mesa-vulkan-drivers \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxrender-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxrender-dev libxtst-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev libdecor-0-dev \
             libasound2-dev libpulse-dev libudev-dev libdrm-dev libgbm-dev libegl-dev
           git clone --depth 1 --branch release-3.4.18 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl-source"
