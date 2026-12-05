@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <vector>
+namespace dream::hle { class Bios; }
 
 namespace ray2dream::cranelift {
 // Experimental RAM block plan with explicit or static discovery preparation. No disk cache.
@@ -11,7 +12,7 @@ namespace ray2dream::cranelift {
 class BlockPlan {
 public:
     enum class Stop { ReachedEnd, Budget, Missing, Changed, Fault, ExceptionReturn, DiscoveryLimit, DiscoveryRejected };
-    struct Result { Stop stop; size_t blocks; int native_status=0; };
+    struct Result { Stop stop; size_t blocks; int native_status=0; size_t services=0; };
     explicit BlockPlan(Api& api):api_(api){}
     BlockPlan(const BlockPlan&)=delete;
     BlockPlan& operator=(const BlockPlan&)=delete;
@@ -19,10 +20,11 @@ public:
     // Replaces the old plan only after all discovered blocks compile successfully.
     std::vector<DiscoveryEntry> discover_and_prepare(System& sys,uint32_t base,size_t count,
         const std::vector<uint32_t>& seeds,size_t limit);
-    Result run(System& sys,uint32_t end,size_t budget);
+    // Budget counts native blocks plus explicitly enabled BIOS services.
+    Result run(System& sys,uint32_t end,size_t budget,hle::Bios* bios=nullptr);
     // Explicitly opt in to incremental discovery on a missing PC, inside the original image only.
     // Never retry a block that executed and faulted, or one whose signature changed.
-    Result run_resolving(System& sys,uint32_t end,size_t budget,size_t extension_budget);
+    Result run_resolving(System& sys,uint32_t end,size_t budget,size_t extension_budget,hle::Bios* bios=nullptr);
     size_t extensions()const noexcept{return extensions_;}
     size_t compilations()const noexcept{return compilations_;}
     size_t size()const noexcept{return entries_.size();}

@@ -121,3 +121,7 @@ The versioned bridge ABI exposes a typed, bounded discovery report (blocks, exte
 ## Prototype 32: bounded resolution of indirect RAM targets
 
 Adds an opt-in dispatcher loop that extends the discovery seed set when execution reaches a missing aligned PC within the supplied RAM image. The discovery graph is rebuilt transactionally, but identical existing blocks retain their compiled code. An explicit extension budget bounds the operation; outside-image targets, unsupported instructions and entries into known delay slots are reported, not executed. Faulted or changed blocks are never automatically retried. Tests cover an indirect JSR/RTS, reuse on repeated execution, reference CPU state/cycles and negative targets. This is a hybrid static/runtime discovery experiment, not yet a persistent AOT cache or a production boot path. Main remains unchanged.
+
+## Prototype 33: explicit BIOS HLE service dispatch
+
+The dispatcher can optionally call the six existing Dream-Recomp BIOS HLE entry points using the supplied Bios object, instead of treating pseudo-addresses as SH-4 RAM. Native blocks and BIOS services have separate counters and share a bounded dispatch budget. Unconfigured HLE calls stop explicitly; no arbitrary registered host function is invoked. The synthetic SYSINFO_ID test compares registers and cycles against the reference interpreter. GD-ROM callback re-entry, interrupt handler discovery, and real game boot remain future work; no game data is used. Main remains unchanged.

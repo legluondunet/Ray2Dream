@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "bridge_runtime.h"
 #include "block_plan.h"
+#include "dream/runtime/hle/bios.h"
 #include "dream/runtime/devinterp/interpreter.h"
 
 using namespace dream;
@@ -415,6 +416,46 @@ static void test_indirect_discovery(Api& api){
     std::cout<<"PASS: indirect RAM targets, bounded incremental discovery, code reuse and rejection guards\n";
 }
 
+static void test_bios_dispatch(Api& api){
+    constexpr uint32_t pc=0x8c010000;
+    constexpr uint16_t words[]={0x410b,0x0009,0x7001,0xa000,0x0009};
+    constexpr uint32_t end=pc+sizeof(words);
+    System sys;sys.install();hle::Bios bios(sys);bios.install();
+    for(size_t i=0;i<std::size(words);++i)sys.memory.write16(pc+2*i,words[i]);
+    auto init=[&]{
+        sys.ctx.pc=pc;sys.ctx.r[0]=0;sys.ctx.r[1]=sys.memory.read32(hle::Bios::kVecSystem);
+        sys.ctx.r[7]=3;sys.ctx.pr=0;sys.ctx.cycles=0;
+        sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+    };
+    init();
+    BlockPlan plan(api);
+    plan.discover_and_prepare(sys,pc,std::size(words),{pc},64);
+    auto without=plan.run_resolving(sys,end,16,2);
+    require(without.stop==BlockPlan::Stop::Missing&&without.blocks==1&&without.services==0&&
+        sys.ctx.pc==hle::Bios::kHookSystem&&bios.counts["sysinfo"]==0,"BIOS opt-in guard");
+    auto service=plan.run_resolving(sys,end,1,0,&bios);
+    require(service.stop==BlockPlan::Stop::Budget&&service.blocks==0&&service.services==1&&
+        sys.ctx.pc==pc+4&&sys.ctx.r[0]==hle::Bios::kSysInfoBlock,"BIOS service return/budget");
+    auto done=plan.run_resolving(sys,end,16,0,&bios);
+    require(done.stop==BlockPlan::Stop::ReachedEnd&&done.blocks==1&&done.services==0&&
+        sys.ctx.r[0]==hle::Bios::kSysInfoBlock+1,"BIOS continuation");
+    const auto expected=pack(sys.ctx);
+    init();
+    devinterp::Options opts;opts.call_translated=false;opts.native_lo=hle::Bios::kHookSystem;
+    opts.native_hi=hle::Bios::kHookGd2+2;opts.max_instructions=5;
+    devinterp::Stats stats;
+    auto ref=devinterp::run(sys.ctx,sys.memory,0xffffffffu,opts,&stats);
+    require(ref==devinterp::Stop::StepLimit&&stats.instructions==5&&sys.ctx.pc==end,"BIOS oracle stop");
+    auto actual=pack(sys.ctx);
+    for(unsigned i=0;i<70;++i)require(actual.regs[i]==expected.regs[i],"BIOS oracle register");
+    require(actual.cycles==expected.cycles&&bios.counts["sysinfo"]==2,"BIOS cycles/calls");
+    init();
+    auto again=plan.run_resolving(sys,end,16,0,&bios);
+    require(again.stop==BlockPlan::Stop::ReachedEnd&&again.blocks==2&&again.services==1&&
+        plan.compilations()==2,"BIOS service accounting");
+    std::cout<<"PASS: explicit BIOS HLE dispatch, guest PR, service budget and interpreter comparison\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -480,6 +521,7 @@ int main(int argc,char** argv){
         test_block_plan(api);
         test_discovery_bridge(api);
         test_indirect_discovery(api);
+        test_bios_dispatch(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

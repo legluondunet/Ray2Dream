@@ -2,6 +2,7 @@
 #include "block_plan.h"
 #include <utility>
 #include <algorithm>
+#include "dream/runtime/hle/bios.h"
 namespace ray2dream::cranelift {
 bool BlockPlan::snapshot(System& sys,uint32_t pc,size_t count,std::vector<uint16_t>& out,size_t max_count){
     constexpr uint32_t base=0x8c000000u;
@@ -78,52 +79,80 @@ std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t
     image_base_=base;image_count_=count;discovery_limit_=limit;seeds_=std::move(next_seeds);
     return entries;
 }
-BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget){
-    size_t done=0;
+// Only the documented existing HLE entry points are callable here. The caller must
+// explicitly supply the Bios instance belonging to sys; no arbitrary host function lookup.
+static bool dispatch_bios(System& sys,hle::Bios& bios){
+    auto& c=sys.ctx;
+    auto& m=sys.memory;
+    using B=hle::Bios;
+    switch(c.pc){
+    case B::kHookSystem:bios.sys_system(c,m);break;
+    case B::kHookFont:bios.sys_font(c,m);break;
+    case B::kHookFlash:bios.sys_flashrom(c,m);break;
+    case B::kHookGd:case B::kHookGd2:bios.sys_gdrom(c,m);break;
+    case B::kHookMisc:bios.sys_misc(c,m);break;
+    default:return false;
+    }
+    // A native BIOS service is a guest function and returns through the guest PR.
+    // Exceptions/nonlocal returns must propagate, not be retried.
+    c.pc=c.pr;
+    return true;
+}
+BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget,hle::Bios* bios){
+    size_t done=0,services=0;
+    auto stop=[&](Stop reason,int status=0){return Result{reason,done,status,services};};
     while(true){
-        if(sys.ctx.pc==end)return {Stop::ReachedEnd,done};
-        if(done==budget)return {Stop::Budget,done};
+        if(sys.ctx.pc==end)return stop(Stop::ReachedEnd);
+        if(done+services==budget)return stop(Stop::Budget);
         // Poll outside native frames; C++ nonlocal returns deliberately propagate.
         if(sys.ctx.cycles>=sys.ctx.next_event)sys.on_poll(sys.ctx,sys.memory);
-        if(sys.ctx.pc==end)return {Stop::ReachedEnd,done};
+        if(sys.ctx.pc==end)return stop(Stop::ReachedEnd);
+        // BIOS pseudo-addresses are never translated as RAM, even if they fall in the image.
+        if(sys.ctx.pc>=hle::Bios::kHookSystem&&sys.ctx.pc<=hle::Bios::kHookGd2&&!(sys.ctx.pc&1u)){
+            if(!bios||!dispatch_bios(sys,*bios))return stop(Stop::Missing);
+            ++services;
+            continue;
+        }
         auto it=entries_.find(sys.ctx.pc);
-        if(it==entries_.end())return {Stop::Missing,done};
+        if(it==entries_.end())return stop(Stop::Missing);
         std::vector<uint16_t> current;
         if(!snapshot(sys,sys.ctx.pc,it->second.words.size(),current)||current!=it->second.words){
             entries_.erase(it);
-            return {Stop::Changed,done};
+            return stop(Stop::Changed);
         }
         const int status=execute_live(api_,it->second.code.get(),sys);
         ++done;
-        if(status==10)return {Stop::ExceptionReturn,done,status};
+        if(status==10)return stop(Stop::ExceptionReturn,status);
         // No interpreter retry: a failed block may already have written memory.
-        if(status!=0)return {Stop::Fault,done,status};
+        if(status!=0)return stop(Stop::Fault,status);
     }
 }
-BlockPlan::Result BlockPlan::run_resolving(System& sys,uint32_t end,size_t budget,size_t extension_budget){
-    size_t done=0,attempted=0;
+BlockPlan::Result BlockPlan::run_resolving(System& sys,uint32_t end,size_t budget,size_t extension_budget,hle::Bios* bios){
+    size_t done=0,attempted=0,services=0;
     while(true){
-        auto result=run(sys,end,budget-done);
+        auto result=run(sys,end,budget-done-services,bios);
         done+=result.blocks;result.blocks=done;
+        services+=result.services;result.services=services;
         if(result.stop!=Stop::Missing)return result;
         const auto pc=sys.ctx.pc;
+        if(pc>=hle::Bios::kHookSystem&&pc<=hle::Bios::kHookGd2)return result;
         if(!image_count_||(pc&1u)||pc<image_base_||
             uint64_t(pc-image_base_)/2>=image_count_)return result;
-        if(attempted==extension_budget)return {Stop::DiscoveryLimit,done};
+        if(attempted==extension_budget)return {Stop::DiscoveryLimit,done,0,services};
         // Re-running discovery with all known seeds rejects an indirect transfer into
         // a known delay slot and splits earlier blocks when a new valid leader appears.
         auto seeds=seeds_;
         if(std::find(seeds.begin(),seeds.end(),pc)!=seeds.end())
-            return {Stop::DiscoveryRejected,done};
+            return {Stop::DiscoveryRejected,done,0,services};
         seeds.push_back(pc);
         ++attempted;
         try{
             discover_and_prepare(sys,image_base_,image_count_,seeds,discovery_limit_);
         }catch(const std::runtime_error&){
-            return {Stop::DiscoveryRejected,done};
+            return {Stop::DiscoveryRejected,done,0,services};
         }
         ++extensions_;
-        if(!entries_.count(pc))return {Stop::DiscoveryRejected,done};
+        if(!entries_.count(pc))return {Stop::DiscoveryRejected,done,0,services};
     }
 }
 }
