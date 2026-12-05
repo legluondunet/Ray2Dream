@@ -56,7 +56,7 @@ uint32_t read_bus(NativeState* s,uint32_t addr,uint32_t width) noexcept{
         if(bus.faults().total()!=faults)s->fault=1;
         sync_after(s,frame);
         return val;
-    }catch(...){s->fault=1;return 0;}
+    }catch(...){if(frame.deferred)*frame.deferred=std::current_exception();s->fault=1;return 0;}
 }
 void write_bus(NativeState* s,uint32_t addr,uint32_t width,uint32_t val) noexcept{
     auto& frame=*reinterpret_cast<Frame*>(s);
@@ -73,7 +73,7 @@ void write_bus(NativeState* s,uint32_t addr,uint32_t width,uint32_t val) noexcep
         }
         if(bus.faults().total()!=faults)s->fault=1;
         sync_after(s,frame);
-    }catch(...){s->fault=1;}
+    }catch(...){if(frame.deferred)*frame.deferred=std::current_exception();s->fault=1;}
 }
 NativeState pack(const sh4::Ctx& c){
     NativeState s{};
@@ -90,8 +90,16 @@ NativeState pack(const sh4::Ctx& c){
 }
 // CPU state is committed only on successful block completion.
 int execute_live(Api& api,const void* code,System& sys){
-    Frame f{pack(sys.ctx),&sys.memory,&sys.ctx};
+    std::exception_ptr deferred;
+    Frame f{pack(sys.ctx),&sys.memory,&sys.ctx,&deferred};
     int status=api.execute(code,&f.state,read_bus,write_bus,cpu_service);
+    // Device callbacks can request a normal stop (window closed, frame limit)
+    // using non-std C++ exceptions. Preserve the original type, but rethrow
+    // only after the native function and Rust ABI have returned.
+    if(deferred){
+        dream::fenv::apply(dream::fenv::from_fpscr(sys.ctx.fpscr));
+        std::rethrow_exception(deferred);
+    }
     if(status!=0)return status;
     auto& ctx=sys.ctx;
     unpack(f.state,ctx);dream::fenv::apply(dream::fenv::from_fpscr(ctx.fpscr));

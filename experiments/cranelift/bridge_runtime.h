@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -37,6 +38,7 @@ struct Frame {
     NativeState state;
     mem::DcMemory* bus=nullptr;
     sh4::Ctx* live=nullptr;
+    std::exception_ptr* deferred=nullptr; // optional C++ exception storage, never passed to Rust
 };
 static_assert(std::is_standard_layout_v<Frame> && offsetof(Frame,state)==0);
 struct DiscoveryEntry {

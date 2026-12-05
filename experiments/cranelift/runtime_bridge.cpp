@@ -684,6 +684,31 @@ static void test_boot_metadata(Api& api){
     std::cout<<"PASS: edition link/load seed mapping, deferred relocation regions and metadata guards\n";
 }
 
+static void test_deferred_device_stop(Api& api){
+    struct StopMarker{unsigned reason;};
+    constexpr uint32_t pc=0x8c010000,mmio=0x005f7000;
+    for(bool write:{false,true}){
+        const uint16_t words[]={uint16_t(write?0x2122:0x6312),0xe405};
+        std::unique_ptr<void,void(*)(void*)> code(api.compile(words,2),api.free_code);
+        require(bool(code),"deferred callback block compilation");
+        System sys;sys.install();Device dev;sys.memory.map_mmio(mmio,mmio+4,&dev);
+        auto& c=sys.ctx;c.pc=pc;c.r[1]=mmio;c.r[2]=17;c.r[4]=42;
+        c.next_event=std::numeric_limits<uint64_t>::max();
+        auto id=sys.sched.add("deferred-device-stop",[&](uint64_t,uint64_t){
+            require(sys.advancing_for_device,"scheduler not inside device guard");
+            throw StopMarker{write?2u:1u};
+        });
+        sys.sched.request(id,1);
+        bool stopped=false;
+        try{(void)execute_live(api,code.get(),sys);}
+        catch(const StopMarker& s){stopped=s.reason==(write?2u:1u);}
+        require(stopped&&!sys.advancing_for_device&&c.cycles==1&&c.pc==pc&&c.r[4]==42,
+            "typed stop lost, guard leaked or block continued");
+        require(dev.reads==0&&dev.writes==0,"device operated after deferred stop");
+    }
+    std::cout<<"PASS: typed device/scheduler stop deferred until C++ boundary; native block halted and guard restored\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -764,6 +789,7 @@ int main(int argc,char** argv){
         test_relocated_code(api);
         test_relocated_irq(api);
         test_boot_metadata(api);
+        test_deferred_device_stop(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

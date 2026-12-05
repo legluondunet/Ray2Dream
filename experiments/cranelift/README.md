@@ -151,3 +151,7 @@ Adds local `--probe-boot FILE` to the experimental fixture. It accepts only the 
 ## Prototype 39: remove unnecessary bridge compilation overhead
 
 The bridge now compiles directly to checked relocation-free bytes using a thread-local reusable Cranelift target configuration, then maps them RW-to-RX as before. It no longer serializes, hashes and decodes a temporary single-block test cache for each compilation. The existing independent AOT cache regression path is unchanged. The new self-test compares 96 direct compilations byte-for-byte against the serialized AOT output and rejects three malformed blocks. Timings are diagnostic only; no real-game startup speed claim or persistent cache trust change.
+
+## Prototype 40: preserve normal runtime stops across the Rust boundary
+
+The existing runtime throws typed C++ stop events when a diagnostic limit or window-close event is reached. Live native memory callbacks now retain the exception in C++ storage, halt the block, and rethrow only after Rust returns. The low-level raw callback fixture still converts exceptions into fault codes. Device scheduler re-entrancy state is reset by RAII even on exceptions. Tests cover typed non-std exceptions during scheduled MMIO reads and writes and verify no subsequent instruction or device operation occurs. This prepares Test 56 integration; arbitrary guest callback re-entry during a native block remains unsupported.

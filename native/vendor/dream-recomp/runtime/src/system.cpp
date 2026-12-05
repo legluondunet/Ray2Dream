@@ -47,8 +47,8 @@ void System::install() {
         if (advancing_for_device || sched.now() >= ctx.cycles)
             return;
         advancing_for_device = true;
+        struct ResetAdvance { bool& active; ~ResetAdvance(){active=false;} } reset{advancing_for_device};
         sched.advance_to(ctx.cycles);
-        advancing_for_device = false;
     };
 }
 
