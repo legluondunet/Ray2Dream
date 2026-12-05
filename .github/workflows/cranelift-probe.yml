@@ -59,19 +59,19 @@ jobs:
           ./oracle-build/sh4-oracle.exe oracle.txt programs.txt coverage.txt
       - name: Rust toolchain (build runner only)
         shell: bash
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build and execute native JIT probe
         shell: bash
         run: |
           set -euo pipefail
-          cargo +stable build --release --manifest-path experiments/cranelift/Cargo.toml
+          cargo +1.100.1 build --locked --release --manifest-path experiments/cranelift/Cargo.toml
           probe=experiments/cranelift/target/release/ray2dream-cranelift-probe
           if [[ "$RUNNER_OS" == Windows ]]; then probe="$probe.exe"; fi
           "$probe" --self-test
           "$probe" oracle.txt | tee probe-report.txt
           "$probe" --aot-validate oracle.txt programs.txt | tee -a probe-report.txt
           "$probe" --coverage coverage.txt | tee -a probe-report.txt
-          cargo +stable metadata --format-version 1 --manifest-path experiments/cranelift/Cargo.toml > cargo-metadata.json
+          cargo +1.100.1 metadata --locked --format-version 1 --manifest-path experiments/cranelift/Cargo.toml > cargo-metadata.json
       - name: Linux runtime bridge
         if: runner.os == 'Linux'
         shell: bash
@@ -88,9 +88,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo +stable rustc --release --manifest-path experiments/cranelift/Cargo.toml --lib -- --print native-static-libs 2>&1 | tee rust-static-libs.txt
+          cargo +1.100.1 rustc --locked --release --manifest-path experiments/cranelift/Cargo.toml --lib -- --print native-static-libs 2>&1 | tee rust-static-libs.txt
           python experiments/cranelift/license_inventory.py cargo-metadata.json dependency-notices > dependency-licenses.txt
-          cargo +stable tree --locked --manifest-path experiments/cranelift/Cargo.toml --edges normal,build > cargo-tree.txt
+          cargo +1.100.1 tree --locked --manifest-path experiments/cranelift/Cargo.toml --edges normal,build > cargo-tree.txt
           cat dependency-licenses.txt
           native_libs=$(python -c 'import re; from pathlib import Path; s=Path("rust-static-libs.txt").read_text(); m=re.findall(r"native-static-libs: ([^\r\n]+)",s); assert m,"rustc did not report native libraries"; print(";".join(m[-1].split()))')
           echo "RUST_NATIVE_LIBS=$native_libs" >> "$GITHUB_ENV"
