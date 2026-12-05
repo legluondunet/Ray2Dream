@@ -227,3 +227,7 @@ CI now emits a machine-readable Cargo host dependency list and separately identi
 ## Prototype 58: isolated first-disc diagnostic
 
 Adds `--diagnose-boot` for a verified original CHD: headless, audio playback off, deterministic RTC by default, bounded slices, first-TA stop, and a distinct default `Ray2DreamCraneliftBoot.log`. It attaches a freshly formatted volatile VMU whose writes succeed in RAM but never adopt a file path. Existing VMU/controller preferences are not loaded or written by this mode; explicit incompatible VMU/bindings arguments are rejected. The synthetic TA fixture checks real Maple write/readback and verifies that the card has no persistent backing file. The ordinary graphical launcher retains its prior storage behavior. Example after building the diagnostic executable locally: `ray2dream-cranelift-boot --disc ORIGINAL.chd --diagnose-boot --native-slices 256 --report boot.log`. A first-TA stop is a boot milestone, not proof of correct rendered frames. No executable archive is published by this experiment.
+
+## Prototype 59: documented binary/source release gate and first-disc protocol
+
+Adds [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) with the actual requirements for reproducing the candidate build and preserving corresponding sources and upstream notices. It documents the first original-CHD diagnostic, which does not require the persistent native cache. The existing CI remains report-only; no combined binary or source bundle is published automatically. This checklist is not a license certification.
