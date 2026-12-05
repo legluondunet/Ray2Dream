@@ -10,6 +10,7 @@
 #include "dream/runtime/mem/dc_memory.h"
 #include "dream/runtime/devinterp/interpreter.h"
 #include "dream/runtime/sh4/ctx.h"
+#include "dream/runtime/system.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -27,6 +28,7 @@ static_assert(sizeof(NativeState)==360 && offsetof(NativeState,cycles)==352);
 struct Frame {
     NativeState state;
     mem::DcMemory* bus=nullptr;
+    sh4::Ctx* live=nullptr;
 };
 static_assert(std::is_standard_layout_v<Frame> && offsetof(Frame,state)==0);
 using Read=uint32_t(*)(NativeState*,uint32_t,uint32_t);
@@ -73,9 +75,34 @@ struct Api {
 #endif
     }
 };
+static NativeState pack(const sh4::Ctx& c);
+static void unpack(const NativeState& s,sh4::Ctx& c){
+    for(unsigned i=0;i<16;++i){
+        c.r[i]=s.regs[i];c.fr[i]=std::bit_cast<float>(s.regs[19+i]);
+        c.xf[i]=std::bit_cast<float>(s.regs[37+i]);
+    }
+    c.t=s.regs[16];c.pc=s.regs[17];c.pr=s.regs[18];
+    c.fpul=s.regs[35];c.fpscr=s.regs[36];c.gbr=s.regs[53];
+    c.mach=s.regs[54];c.macl=s.regs[55];c.sr=s.regs[56]|c.t;
+    c.vbr=s.regs[57];c.ssr=s.regs[58];c.spc=s.regs[59];c.dbr=s.regs[60];c.sgr=s.regs[61];
+    for(unsigned i=0;i<8;++i)c.r_bank[i]=s.regs[62+i];
+    if(s.regs[70])c.next_event=0;
+    c.cycles=s.cycles;
+}
+// A scheduler event may update the deadline, but must not silently replace the guest CPU.
+static bool sync_after(NativeState* s,Frame& frame){
+    if(!frame.live)return true;
+    auto current=pack(*frame.live);
+    for(unsigned i=0;i<70;++i)if(current.regs[i]!=s->regs[i]){s->fault=4;return false;}
+    if(current.cycles!=s->cycles){s->fault=4;return false;}
+    s->regs[70]=current.regs[70];
+    return true;
+}
 static uint32_t read_bus(NativeState* s,uint32_t addr,uint32_t width) noexcept{
-    auto& bus=*reinterpret_cast<Frame*>(s)->bus;
+    auto& frame=*reinterpret_cast<Frame*>(s);
+    auto& bus=*frame.bus;
     try{
+        if(frame.live)unpack(*s,*frame.live);
         const auto faults=bus.faults().total();
         uint32_t val=0;
         switch(width){
@@ -85,12 +112,15 @@ static uint32_t read_bus(NativeState* s,uint32_t addr,uint32_t width) noexcept{
         default:s->fault=1;return 0;
         }
         if(bus.faults().total()!=faults)s->fault=1;
+        sync_after(s,frame);
         return val;
     }catch(...){s->fault=1;return 0;}
 }
 static void write_bus(NativeState* s,uint32_t addr,uint32_t width,uint32_t val) noexcept{
-    auto& bus=*reinterpret_cast<Frame*>(s)->bus;
+    auto& frame=*reinterpret_cast<Frame*>(s);
+    auto& bus=*frame.bus;
     try{
+        if(frame.live)unpack(*s,*frame.live);
         const auto faults=bus.faults().total();
         switch(width){
         case 1:bus.write8(addr,uint8_t(val));break;
@@ -100,6 +130,7 @@ static void write_bus(NativeState* s,uint32_t addr,uint32_t width,uint32_t val) 
         default:s->fault=1;return;
         }
         if(bus.faults().total()!=faults)s->fault=1;
+        sync_after(s,frame);
     }catch(...){s->fault=1;}
 }
 static NativeState pack(const sh4::Ctx& c){
@@ -158,6 +189,107 @@ static void test_store_queue(Api& api){
     std::cout<<"PASS: 64 AOT store-queue flush comparisons (both queues, 32-byte RAM bursts)\n";
 }
 
+// CPU state is committed only on successful block completion.
+static int execute_live(Api& api,const void* code,System& sys){
+    Frame f{pack(sys.ctx),&sys.memory,&sys.ctx};
+    int status=api.execute(code,&f.state,read_bus,write_bus);
+    if(status==0)unpack(f.state,sys.ctx);
+    return status;
+}
+struct ClockDevice final:mem::MmioHandler{
+    System& sys;
+    std::array<uint64_t,2> cycles{};
+    std::array<uint32_t,2> pcs{};
+    unsigned count=0;
+    uint32_t value=0;
+    bool fired=false;
+    explicit ClockDevice(System& s):sys(s){}
+    void observe(){
+        require(count<2,"unexpected clock device access");
+        cycles[count]=sys.sched.now();pcs[count]=sys.ctx.pc;++count;
+        require(sys.ctx.cycles==sys.sched.now(),"stale live CPU clock");
+    }
+    uint32_t read(uint32_t,unsigned width)override{
+        require(width==4,"clock read width");observe();
+        return value+(fired?0x100u:0u);
+    }
+    void write(uint32_t,uint32_t v,unsigned width)override{
+        require(width==4,"clock write width");observe();value=v;
+    }
+};
+struct ClockResult{NativeState state;std::array<uint64_t,2> cycles;std::array<uint32_t,2> pcs;uint64_t event_cycle;};
+static ClockResult clock_run(Api& api,const void* code,bool native,uint32_t trial){
+    System sys;sys.install();
+    auto& ctx=sys.ctx;
+    constexpr uint32_t pc=0x8c010000,mmio=0x005f7000;
+    constexpr uint16_t words[]={0xe205,0x7201,0x2122,0x7201,0x6342};
+    ClockDevice dev(sys);sys.memory.map_mmio(mmio,mmio+4,&dev);
+    ctx.pc=pc;ctx.r[1]=mmio;ctx.r[4]=mmio;
+    ctx.cycles=uint64_t(trial)*16;ctx.next_event=std::numeric_limits<uint64_t>::max();
+    sys.sched.advance_to(ctx.cycles);
+    uint64_t event_cycle=0;
+    auto id=sys.sched.add("bridge-clock-test",[&](uint64_t now,uint64_t){dev.fired=true;event_cycle=now;});
+    sys.sched.request(id,4);
+    if(native){
+        require(execute_live(api,code,sys)==0,"native clock block");
+    }else{
+        for(unsigned i=0;i<5;++i)sys.memory.write16(pc+2*i,words[i]);
+        devinterp::Options opts;opts.call_translated=false;opts.max_instructions=5;
+        devinterp::Stats stats;
+        require(devinterp::run(ctx,sys.memory,pc+0x100,opts,&stats)==devinterp::Stop::StepLimit,"clock reference");
+    }
+    require(dev.count==2&&dev.fired&&ctx.r[3]==0x106,"device/event result");
+    require(dev.cycles[0]==uint64_t(trial)*16+3&&dev.cycles[1]==uint64_t(trial)*16+5,"MMIO cycle timing");
+    require(dev.pcs[0]==pc+4&&dev.pcs[1]==pc+8,"MMIO PC timing");
+    require(event_cycle==uint64_t(trial)*16+4,"scheduler deadline");
+    return {pack(ctx),dev.cycles,dev.pcs,event_cycle};
+}
+static void test_clock(Api& api){
+    constexpr uint16_t words[]={0xe205,0x7201,0x2122,0x7201,0x6342};
+    void* code=api.compile(words,5);require(code,"clock block compile");
+    for(unsigned trial=0;trial<32;++trial){
+        auto expected=clock_run(api,code,false,trial);
+        auto actual=clock_run(api,code,true,trial);
+        for(unsigned i=0;i<71;++i)require(actual.state.regs[i]==expected.state.regs[i],"clock state mismatch");
+        require(actual.state.cycles==expected.state.cycles&&actual.cycles==expected.cycles&&
+            actual.pcs==expected.pcs&&actual.event_cycle==expected.event_cycle,"scheduler comparison mismatch");
+    }
+    api.free_code(code);
+    std::cout<<"PASS: 32 System scheduler/MMIO comparisons, live CPU context synchronized\n";
+}
+// Poll only outside native code. A test handler acknowledges the interrupt using a mapped
+// register and executes RTE via the existing interpreter; the tested main blocks are native.
+struct Ack final:mem::MmioHandler{
+    System& sys;unsigned count=0;
+    explicit Ack(System& s):sys(s){}
+    uint32_t read(uint32_t,unsigned)override{return 0;}
+    void write(uint32_t,uint32_t,unsigned)override{++count;sys.intc.set_pending(sh4::Irq::Irl9,false);}
+};
+static void test_irq_boundary(Api& api){
+    constexpr uint16_t first[]={0x7001,0x0009},second[]={0x7002,0x0009};
+    void* a=api.compile(first,2);void* b=api.compile(second,2);require(a&&b,"IRQ blocks compile");
+    for(unsigned trial=0;trial<16;++trial){
+        System sys;sys.install();sys.interpret_all=true;
+        auto& ctx=sys.ctx;
+        constexpr uint32_t pc=0x8c010000,vbr=0x8c030000,mmio=0x005f7000;
+        Ack ack(sys);sys.memory.map_mmio(mmio,mmio+4,&ack);
+        ctx.pc=pc;ctx.vbr=vbr;ctx.r[0]=trial;ctx.r[15]=0x8c0ff000;
+        ctx.sr=sh4::SR_MD;ctx.next_event=2;ctx.r_bank[1]=mmio;ctx.r_bank[2]=1;
+        // MOV.L R2,@R1; RTE; NOP. The handler uses the banked registers.
+        sys.memory.write16(vbr+0x600,0x2122);sys.memory.write16(vbr+0x602,0x002b);
+        sys.memory.write16(vbr+0x604,0x0009);
+        auto id=sys.sched.add("bridge-irq",[&](uint64_t,uint64_t){sys.intc.set_pending(sh4::Irq::Irl9,true);});
+        sys.sched.request(id,2);
+        require(execute_live(api,a,sys)==0&&ctx.pc==pc+4,"first IRQ block");
+        if(ctx.cycles>=ctx.next_event)sys.on_poll(ctx,sys.memory);
+        require(sys.interrupts_delivered==1&&ack.count==1&&sys.nesting==0,"IRQ acknowledgement");
+        require(ctx.pc==pc+4&&ctx.r[0]==trial+1&&ctx.sr==sh4::SR_MD,"IRQ context restored");
+        require(execute_live(api,b,sys)==0&&ctx.pc==pc+8&&ctx.r[0]==trial+3,"native resume");
+    }
+    api.free_code(a);api.free_code(b);
+    std::cout<<"PASS: 16 native block boundary IRQ deliveries and resumes (reference handler)\n";
+}
+
 int main(int argc,char** argv){
     try{
         require(argc==2,"usage: runtime-bridge-test <shared-library>");
@@ -208,6 +340,8 @@ int main(int argc,char** argv){
         std::cout<<"PASS: "<<count<<" AOT comparisons on DcMemory (RAM aliases, VRAM, ARAM, MMIO); one compiled block reused\n";
         std::cout<<"PASS: MMIO callback exception contained and invalid opcode rejected\n";
         test_store_queue(api);
+        test_clock(api);
+        test_irq_boundary(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

@@ -81,3 +81,7 @@ Prototype 19 passed 108,160 AOT comparisons per OS. Prototype 20 adds a C ABI be
 ## Prototype 21: store queue service
 
 Prototype 20 passed on both platforms with 128 real-bus comparisons. A versioned write-callback service (width zero) routes store-queue PREF to DcMemory::sq_flush. The synthetic RAM callback continues to reject this service. 64 new differential cases cover both queues and 32-byte RAM bursts. Bridge ABI 2 and cache version 13. Scheduler/context synchronization and graphics device bursts remain to be tested separately. Main remains unchanged.
+
+## Prototype 22: live system context and interrupt boundary
+
+Prototype 21 passed all tests on both operating systems. Prototype 22 synchronizes the experimental NativeState to the real System::ctx before bus calls and after successful block completion. The callback rejects changes to guest registers or cycles made by a device, rather than silently overwriting them; deadline requests are preserved. Added 32 comparisons of timed MMIO and a real scheduler event against the interpreter, plus 16 boundary interrupt tests using the existing System IRQ controller and a reference-interpreted handler followed by native resumption. Polls occur outside Rust/native frames. This does not yet translate RTE/TRAPA, handle nonlocal task switches in a running block, or support every FPSCR mode. No game code or production main changes.
