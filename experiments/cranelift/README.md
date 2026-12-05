@@ -163,3 +163,7 @@ Adds a separate experimental `ray2dream-cranelift-boot` target compiling the exi
 ## Prototype 42: direct-mapped RAM execution aliases
 
 The dispatcher now normalizes supported 0x0C/0x8C/0xAC main-RAM addresses only when selecting or discovering a compiled block. Architectural PC, PR and PC-relative semantics are not rewritten; the same native code is reusable across aliases. The six BIOS HLE points are likewise recognized through these aliases. Synthetic tests compare all nine caller/callee alias pairs with the interpreter and reject a P4 address. This is not a general MMU/TLB implementation or a claim that arbitrary mirrored RAM ranges are executable.
+
+## Prototype 43: optional Vulkan/SDL3 frontend and isolated experimental storage
+
+`-DRAY2DREAM_CRANELIFT_RENDERER=ON` enables the existing renderer and SDL3 audio on the static boot target; configuration fails explicitly if either frontend target is missing. This is a build option, not yet a tested graphical executable. Default CI remains headless. The native-only help now advertises supported diagnostic flags, and incompatible interpreter/replay/save-state requests are rejected before creating files. The experimental launcher uses a distinct default VMU filename, controller bindings and log, so it does not overwrite Test 56 defaults. Explicit `--vmu` remains available; save-state buttons display a disabled message. No production changes without the experimental compile definition.

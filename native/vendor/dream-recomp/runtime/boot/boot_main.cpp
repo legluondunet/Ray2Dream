@@ -1753,8 +1753,26 @@ int main(int argc, char** argv) {
             scale = static_cast<unsigned>(std::strtoul(argv[++i], nullptr, 0));
         else if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) {
 #ifdef RAY2DREAM_DIRECT_BOOT
+#ifdef RAY2DREAM_CRANELIFT
+            std::puts("Ray2Dream Cranelift: experimental, verified original CHD required.\n"
+                      "  --disc FILE   select original CHD\n"
+                      "  --check-disc  verify and identify only\n"
+                      "  --headless    run without a Vulkan window\n"
+                      "  --max-frames N / --max-seconds S / --stop-on-ta\n"
+                      "  --report FILE  diagnostic report\n"
+                      "  --vmu FILE     explicitly choose a memory card\n"
+                      "Save states, legacy --config, interpreter and replay are unavailable.\n"
+#ifdef DREAM_WITH_RENDERER
+                      "Vulkan/SDL3 frontend compiled in; real-game output not yet validated."
+#else
+                      "Headless build: use --headless to run, or --check-disc to verify."
+#endif
+            );
+            return 0;
+#else
             std::puts("Ray2Dream: launch without arguments to detect a CHD beside the executable.\n"
                       "  --disc FILE   select original CHD\n  --check-disc   verify and identify only\n  --headless     direct boot without Vulkan window");
+#endif
 #endif
             usage(argv[0], stdout);
             return 0;
@@ -1767,7 +1785,11 @@ int main(int argc, char** argv) {
 #ifdef RAY2DREAM_DIRECT_BOOT
     const bool direct=config.empty();
 #ifdef RAY2DREAM_CRANELIFT
-    if(!direct){std::fprintf(stderr,"Experimental Cranelift boot requires a verified original CHD, not --config\n");return 2;}
+    if(!direct||interpret_all||replay_all||replay_self_check||!replay_only.empty()||state_request||
+       std::getenv("RAY2DREAM_STATE_SAVE_AT")||std::getenv("RAY2DREAM_STATE_LOAD_AT")){
+        std::fprintf(stderr,"Experimental Cranelift boot requires a verified original CHD; legacy config, replay, interpreter and save-state options are disabled\n");
+        return 2;
+    }
 #endif
     if (!direct && (!original_disc.empty() || check_disc || direct_headless)) {
         std::fprintf(stderr,"--config cannot be combined with direct boot options\n");return 2;
@@ -1821,9 +1843,16 @@ int main(int argc, char** argv) {
             const auto paths=ray2dream::storage_paths(directory);
             state_dir=paths.data/"savestates"/original.region;
             fs::create_directories(paths.config);fs::create_directories(paths.data/"saves");fs::create_directories(paths.state);
+#ifdef RAY2DREAM_CRANELIFT
+            // Do not touch the Test 56 VMU, controller preferences or report by default.
+            if(vmu.empty())vmu=(paths.data/"saves"/(original.region+"-cranelift.vmu")).string();
+            if(!bindings_file_set){bindings_file=((paths.config==directory?paths.state:paths.config)/"controller-bindings-cranelift.toml").string();bindings_file_set=true;}
+            if(report.empty())report=((paths.config==directory?directory:paths.state)/"Ray2DreamCranelift.log").string();
+#else
             if(vmu.empty())vmu=(paths.data/"saves"/(original.region+".vmu")).string();
             if(!bindings_file_set){bindings_file=((paths.config==directory?paths.state:paths.config)/"controller-bindings.toml").string();bindings_file_set=true;}
             if(report.empty())report=((paths.config==directory?directory:paths.state)/"Ray2Dream.log").string();
+#endif
         } catch(const std::exception& e){std::fprintf(stderr,"Ray2Dream: %s\n",e.what());return 2;}
     } else
 #endif
@@ -2173,10 +2202,16 @@ int main(int argc, char** argv) {
             }
             using Control=dream::render::vk::Control;
             if(!live->menu.is_open()) {
+#ifdef RAY2DREAM_CRANELIFT
+                if(live->window.pressed(Control::NextSlot)||live->window.pressed(Control::PrevSlot)||
+                   live->window.pressed(Control::SaveState)||live->window.pressed(Control::LoadState))
+                    live->notify("SAVE STATES DISABLED IN CRANELIFT EXPERIMENT");
+#else
                 if(live->window.pressed(Control::NextSlot)) { state_slot=(state_slot+1)%10; live->notify("STATE SLOT "+std::to_string(state_slot)); }
                 if(live->window.pressed(Control::PrevSlot)) { state_slot=(state_slot+9)%10; live->notify("STATE SLOT "+std::to_string(state_slot)); }
                 if(live->window.pressed(Control::SaveState)) state_request=1;
                 else if(live->window.pressed(Control::LoadState)) state_request=2;
+#endif
                 bool faster=live->window.held(Control::FastForward);
                 if(faster!=fast_forward) {
                     fast_forward=faster; if(reset_audio) reset_audio();
@@ -2718,7 +2753,7 @@ int main(int argc, char** argv) {
         return request==2;
     };
 #ifdef RAY2DREAM_CRANELIFT
-    std::printf("Experimental Cranelift backend: save states disabled; bounded headless run\n");
+    std::printf("Experimental Cranelift backend: save states disabled; bounded run\n");
 #else
     std::printf("F5 saves state, F8 loads state, F6/F7 select slot, hold F4 for fast forward\n");
 #endif
