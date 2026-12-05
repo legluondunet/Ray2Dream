@@ -27,7 +27,7 @@ const RAM_BASE:u32=0x8c020000;
 const RAM_SIZE:usize=64;
 type Ram=[u8;RAM_SIZE];
 #[repr(C)]
-struct Machine { regs:State, ram:Ram, fault:u32, cycles:u64 }
+struct Machine { regs:State, ram:Ram, fault:u32, cycles:u64, action:u32, argument:u32 }
 type Read=unsafe extern "C" fn(*mut Machine,u32,u32)->u32;
 type Write=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
 type Service=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
@@ -192,9 +192,9 @@ fn decode(w: u16) -> Result<Op,String> {
     Ok(op)
 }
 #[derive(Clone,Copy,Debug)]
-enum Branch { Cond{on_t:bool,delayed:bool}, Relative{link:bool}, Register{relative:bool,link:bool}, Return }
+enum Branch { Cond{on_t:bool,delayed:bool}, Relative{link:bool}, Register{relative:bool,link:bool}, Return, Rte, Trap, Sleep }
 impl Branch {
-    fn delayed(self)->bool { !matches!(self, Self::Cond{delayed:false,..}) }
+    fn delayed(self)->bool { !matches!(self, Self::Cond{delayed:false,..}|Self::Trap|Self::Sleep) }
 }
 fn branch(w:u16)->Option<Branch>{
     use Branch::*;
@@ -211,6 +211,9 @@ fn branch(w:u16)->Option<Branch>{
         _=>{}
     }
     if w==0x000b{return Some(Return);}
+    if w==0x002b{return Some(Rte);}
+    if w==0x001b{return Some(Sleep);}
+    if w&0xff00==0xc300{return Some(Trap);}
     match w&0xf0ff {
         0x0023=>Some(Register{relative:true,link:false}),
         0x0003=>Some(Register{relative:true,link:true}),
@@ -254,6 +257,7 @@ fn branch_target(b:&mut FunctionBuilder,p:Value,pc:Value,w:u16,op:Branch)->Value
             dest
         }
         Return=>get(b,p,PR),
+        Rte|Trap|Sleep=>pc,
     }
 }
 fn get(b: &mut FunctionBuilder, p: Value, r: usize) -> Value {
@@ -332,13 +336,19 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
     let wr=b.import_signature(write_sig);
     let start_pc=get(&mut b,p,PC);
     let mut exit_pc=None;
+    let mut exit_action=None;
     for (i,(&word, op)) in words.iter().zip(decoded).enumerate() {
         let pc=b.ins().iadd_imm(start_pc,(i*2) as i64);
         put(&mut b,p,PC,pc);
         let one=b.ins().iconst(types::I64,1);
         add_cycles(&mut b,p,one);
         let Some(op)=op else{
-            exit_pc=Some(branch_target(&mut b,p,pc,word,branch(word).unwrap()));
+            let flow=branch(word).unwrap();
+            exit_pc=Some(branch_target(&mut b,p,pc,word,flow));
+            exit_action=match flow{
+                Branch::Rte=>Some((1,0)),Branch::Trap=>Some((2,word as u8 as u32)),
+                Branch::Sleep=>Some((3,0)),_=>None
+            };
             continue;
         };
         let n = ((word >> 8)&15) as usize;
@@ -925,6 +935,14 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
     }
     let final_pc=exit_pc.unwrap_or_else(||b.ins().iadd_imm(start_pc,(words.len()*2) as i64));
     put(&mut b,p,PC,final_pc);
+    // Commit a control request only after the complete block and delay slot.
+    // The host processes it after all native and Rust frames have returned.
+    if let Some((action,arg))=exit_action{
+        let a=b.ins().iconst(types::I32,action as i64);
+        let v=b.ins().iconst(types::I32,arg as i64);
+        b.ins().store(MemFlags::new(),a,p,std::mem::offset_of!(Machine,action)as i32);
+        b.ins().store(MemFlags::new(),v,p,std::mem::offset_of!(Machine,argument)as i32);
+    }
     b.ins().return_(&[]);
     b.switch_to_block(fault_exit);b.seal_block(fault_exit);b.ins().return_(&[]);
     b.finalize();
@@ -989,11 +1007,11 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     let start=Instant::now();
     let host_before=host_fp::controls();
     for (i,c) in cases.iter().enumerate() {
-        let mut state=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in};
+        let mut state=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in,action:0,argument:0};
         let f:Native=unsafe { std::mem::transmute(module.get_finalized_function(ids[&c.words])) };
         unsafe{invoke_native(f,&mut state,ram_read,ram_write,ram_service);}
         if host_fp::controls()!=host_before{return Err("host floating-point controls leaked".into());}
-        if state.regs!=c.expected || state.ram!=c.ram_out || state.cycles!=c.cycles_out || state.fault!=0{
+        if state.regs!=c.expected || state.ram!=c.ram_out || state.cycles!=c.cycles_out || state.fault!=0||state.action!=0{
             return Err(format!("case {i} words {:04x?}: got {:08x?}, expected {:08x?}, RAM match={}, cycles={}/{}, fault={}",c.words,state.regs,c.expected,state.ram==c.ram_out,state.cycles,c.cycles_out,state.fault).into());
         }
     }
@@ -1001,7 +1019,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     for(id,reg)in[(rf,2),(wf,1)]{
         let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(id))};
         for addr in [0,RAM_BASE-1,RAM_BASE+61,RAM_BASE+64,u32::MAX]{
-            let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
+            let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0,action:0,argument:0};
             s.regs[reg]=addr;
             let before=s.regs;
             unsafe{invoke_native(f,&mut s,ram_read,ram_write,ram_service);}
@@ -1013,7 +1031,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     println!("PASS: 10 out-of-range RAM accesses stopped without writeback or subsequent instruction");
     let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(fp_guard))};
     for mode in [1<<2,1<<3,1<<4,1<<5,1<<6,1<<7,1<<22,1<<19]{
-        let mut s=Machine{regs:[0;STATE_WORDS],ram:[0;RAM_SIZE],fault:0,cycles:0};
+        let mut s=Machine{regs:[0;STATE_WORDS],ram:[0;RAM_SIZE],fault:0,cycles:0,action:0,argument:0};
         s.regs[fpu::FPSCR]=mode;s.regs[fpu::FR+1]=1.0f32.to_bits();s.regs[fpu::FR+2]=2.0f32.to_bits();
         let before=s.regs;
         unsafe{invoke_native(f,&mut s,ram_read,ram_write,ram_service);}
@@ -1022,7 +1040,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     println!("PASS: 8 unsupported FPSCR modes or odd-register double operations stopped safely");
     let f:Native=unsafe{std::mem::transmute(module.get_finalized_function(sq_guard))};
     for addr in [0xe0000000u32,0xe0000020,0xe3ffffe0,0xe3ffffff]{
-        let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
+        let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0,action:0,argument:0};
         s.regs[1]=addr;
         let before=s.regs;
         unsafe{invoke_native(f,&mut s,ram_read,ram_write,ram_service);}
@@ -1033,12 +1051,12 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     println!("PASS: 4 store-queue PREF addresses stopped before subsequent instruction");
     if compile(&mut module,&[0xffff],ids.len()+4).is_ok() { return Err("unsupported opcode accepted".into()); }
     println!("PASS: unsupported opcode rejected");
-    for words in [&[0xa000][..],&[0xa000,0x8900][..],&[0x8900,0x0009][..],&[0xa000,0x0009,0x0009][..]]{
+    for words in [&[0xa000][..],&[0xa000,0x8900][..],&[0x8900,0x0009][..],&[0xa000,0x0009,0x0009][..],&[0x002b][..],&[0xc312,0x0009][..],&[0xa000,0x001b][..]]{
         if compile(&mut module,words,ids.len()+5).is_ok(){
             return Err("malformed branch block accepted".into());
         }
     }
-    println!("PASS: 4 malformed branch/slot blocks rejected");
+    println!("PASS: 7 malformed branch/slot/control blocks rejected");
     Ok(())
 }
 fn self_test() -> Vec<Case> {
@@ -1079,8 +1097,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(205,0,58742,59001,209){
-        return Err("unexpected prototype 23 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(208,0,59000,59001,209){
+        return Err("unexpected prototype 25 coverage; review decoder changes".into());
     }
     Ok(())
 }

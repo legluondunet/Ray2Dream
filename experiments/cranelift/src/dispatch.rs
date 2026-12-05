@@ -80,6 +80,7 @@ pub(super) fn extend_keys(programs:&[Program],wanted:&mut BTreeSet<Vec<u16>>){
 fn execute(m:&mut Machine,blocks:&Blocks,mapped:&BTreeMap<Vec<u16>,Mmap>,end:u32,limit:usize)->Result<usize,String>{
     for n in 0..=limit{
         if m.fault!=0{return Err("guest memory fault".into());}
+        if m.action!=0{return Err("runtime control action unavailable in synthetic dispatcher".into());}
         if m.regs[PC]==end{return Ok(n);}
         if n==limit{return Err("block budget exhausted".into());}
         let words=blocks.get(&m.regs[PC]).ok_or("unmapped guest PC")?;
@@ -93,7 +94,7 @@ pub(super) fn validate(programs:&[Program],mapped:&BTreeMap<Vec<u16>,Mmap>)->Res
     let mut total=0;
     for (i,p) in programs.iter().enumerate(){
         let c=&p.case;
-        let mut m=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in};
+        let mut m=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in,action:0,argument:0};
         let end=BASE+(c.words.len()*2)as u32;
         total+=execute(&mut m,&p.blocks,mapped,end,LIMIT)?;
         if m.regs!=c.expected||m.ram!=c.ram_out||m.cycles!=c.cycles_out||m.fault!=0{
@@ -102,7 +103,7 @@ pub(super) fn validate(programs:&[Program],mapped:&BTreeMap<Vec<u16>,Mmap>)->Res
     }
     println!("PASS: {} complete AOT program comparisons, {} native block executions, no recompilation",programs.len(),total);
     let p=&programs[0];
-    let mut m=Machine{regs:p.case.input,ram:p.case.ram_in,fault:0,cycles:0};
+    let mut m=Machine{regs:p.case.input,ram:p.case.ram_in,fault:0,cycles:0,action:0,argument:0};
     m.regs[PC]=BASE+1;
     if execute(&mut m,&p.blocks,mapped,BASE+64,LIMIT).unwrap_err()!="unmapped guest PC"{
         return Err("bad PC not rejected".into());

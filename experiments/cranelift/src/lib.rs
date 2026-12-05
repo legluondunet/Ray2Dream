@@ -5,7 +5,7 @@ include!("main.rs");
 use std::ffi::c_void;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 #[no_mangle]
-pub extern "C" fn ray2dream_bridge_abi()->u32{4}
+pub extern "C" fn ray2dream_bridge_abi()->u32{5}
 #[no_mangle]
 pub extern "C" fn ray2dream_bridge_state_size()->usize{std::mem::size_of::<Machine>()}
 #[no_mangle]
@@ -23,6 +23,7 @@ pub unsafe extern "C" fn ray2dream_bridge_compile(words:*const u16,len:usize)->*
 pub unsafe extern "C" fn ray2dream_bridge_execute(code:*const c_void,state:*mut Machine,read:Option<Read>,write:Option<Write>,service:Option<Service>)->i32{
     let (Some(read),Some(write),Some(service))=(read,write,service) else{return -1;};
     if code.is_null()||state.is_null(){return -1;}
+    if unsafe{(*state).fault!=0||(*state).action!=0}{return -1;}
     catch_unwind(AssertUnwindSafe(||{
         let code=unsafe{&*code.cast::<memmap2::Mmap>()};
         let native:Native=unsafe{std::mem::transmute(code.as_ptr())};

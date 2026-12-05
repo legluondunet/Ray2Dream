@@ -25,8 +25,9 @@ struct NativeState {
     uint8_t test_ram[64]{};
     uint32_t fault=0;
     uint64_t cycles=0;
+    uint32_t action=0,argument=0;
 };
-static_assert(sizeof(NativeState)==360 && offsetof(NativeState,cycles)==352);
+static_assert(sizeof(NativeState)==368 && offsetof(NativeState,cycles)==352 && offsetof(NativeState,action)==360);
 struct Frame {
     NativeState state;
     mem::DcMemory* bus=nullptr;
@@ -68,7 +69,7 @@ struct Api {
         compile=symbol<decltype(compile)>("ray2dream_bridge_compile");
         execute=symbol<decltype(execute)>("ray2dream_bridge_execute");
         free_code=symbol<decltype(free_code)>("ray2dream_bridge_free");
-        if(abi()!=4||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
+        if(abi()!=5||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
     }
     ~Api(){
 #ifdef _WIN32
@@ -212,8 +213,26 @@ static void test_store_queue(Api& api){
 static int execute_live(Api& api,const void* code,System& sys){
     Frame f{pack(sys.ctx),&sys.memory,&sys.ctx};
     int status=api.execute(code,&f.state,read_bus,write_bus,cpu_service);
-    if(status==0){unpack(f.state,sys.ctx);dream::fenv::apply(dream::fenv::from_fpscr(sys.ctx.fpscr));}
-    return status;
+    if(status!=0)return status;
+    auto& ctx=sys.ctx;
+    unpack(f.state,ctx);dream::fenv::apply(dream::fenv::from_fpscr(ctx.fpscr));
+    // Native execution is over: these C++ hooks may throw NonLocalReturn safely.
+    switch(f.state.action){
+    case 0:return 0;
+    case 1:return sh4::rte(ctx,sys.memory)?10:0;
+    case 2:{
+        const uint32_t resume=ctx.pc+2;
+        sh4::trapa(ctx,sys.memory,f.state.argument);
+        ctx.pc=resume;return 0;
+    }
+    case 3:{
+        const uint32_t resume=ctx.pc+2;
+        if(ctx.next_event==std::numeric_limits<uint64_t>::max())return 6;
+        if(ctx.cycles<ctx.next_event)ctx.cycles=ctx.next_event;
+        sh4::deliver_irq(ctx,sys.memory);ctx.pc=resume;return 0;
+    }
+    default:return 6;
+    }
 }
 struct ClockDevice final:mem::MmioHandler{
     System& sys;
@@ -363,6 +382,108 @@ static void test_reset_fpscr(Api& api){
     std::cout<<"PASS: 32 Katana reset FPSCR comparisons, host rounding mode restored\n";
 }
 
+struct ControlResult{NativeState state;uint32_t tra,expevt;uint64_t traps,event_cycle;};
+static ControlResult control_run(Api& api,const void* code,bool native,unsigned kind,unsigned trial){
+    System sys;sys.install();sys.interpret_all=true;
+    auto& ctx=sys.ctx;
+    constexpr uint32_t pc=0x8c010000,vbr=0x8c030000;
+    ctx.pc=pc;ctx.vbr=vbr;ctx.r[0]=trial;ctx.r_bank[0]=trial+100;
+    ctx.r[15]=0x8c0ff000;ctx.next_event=std::numeric_limits<uint64_t>::max();
+    ctx.sr=sh4::SR_MD;ctx.t=trial&1;
+    uint64_t event_cycle=0;
+    unsigned steps=1;
+    if(kind==0){
+        sys.memory.write16(pc,0xc312);
+        sys.memory.write16(vbr+0x100,0x7003);
+        sys.memory.write16(vbr+0x102,0x002b);sys.memory.write16(vbr+0x104,0x0009);
+    }else if(kind==1){
+        steps=2;ctx.sr=sh4::SR_MD|sh4::SR_RB|sh4::SR_BL;
+        ctx.ssr=sh4::SR_MD|(trial&1);ctx.spc=pc+0x200;
+        sys.memory.write16(pc,0x002b);sys.memory.write16(pc+2,0xe005);
+    }else{
+        ctx.sr=0x700000f0u;ctx.next_event=20+trial;
+        sys.memory.write16(pc,0x001b);
+        auto id=sys.sched.add("bridge-sleep",[&](uint64_t now,uint64_t){event_cycle=now;});
+        sys.sched.request(id,ctx.next_event);
+    }
+    if(native){
+        require(execute_live(api,code,sys)==0,"native control action");
+    }else{
+        devinterp::Options opts;opts.call_translated=false;opts.max_instructions=steps;
+        devinterp::Stats stats;
+        require(devinterp::run(ctx,sys.memory,pc+0x100,opts,&stats)==devinterp::Stop::StepLimit,"control oracle");
+    }
+    if(kind==0){
+        require(ctx.pc==pc+2&&sys.traps_taken==1&&ctx.r_bank[0]==trial+103,"TRAPA state");
+    }else if(kind==1){
+        require(ctx.pc==pc+0x200&&ctx.r[0]==trial+100&&ctx.r_bank[0]==5,"RTE delay slot/banks");
+    }else{
+        require(ctx.pc==pc+2&&ctx.cycles==20+trial&&event_cycle==20+trial,"SLEEP wakeup");
+    }
+    return {pack(ctx),sys.memory.tra,sys.memory.expevt,sys.traps_taken,event_cycle};
+}
+static void test_control_actions(Api& api){
+    constexpr uint16_t trap[]={0xc312},rte[]={0x002b,0xe005},sleep[]={0x001b};
+    std::array<void*,3> blocks={api.compile(trap,1),api.compile(rte,2),api.compile(sleep,1)};
+    for(unsigned kind=0;kind<3;++kind){
+        require(blocks[kind],"control block compile");
+        for(unsigned trial=0;trial<16;++trial){
+            auto a=control_run(api,blocks[kind],false,kind,trial);
+            auto b=control_run(api,blocks[kind],true,kind,trial);
+            for(unsigned i=0;i<71;++i)require(a.state.regs[i]==b.state.regs[i],"control register mismatch");
+            require(a.state.cycles==b.state.cycles&&a.tra==b.tra&&a.expevt==b.expevt&&
+                a.traps==b.traps&&a.event_cycle==b.event_cycle,"control result mismatch");
+        }
+        api.free_code(blocks[kind]);
+    }
+    constexpr uint16_t ldtlb=0x0038;
+    require(api.compile(&ldtlb,1)==nullptr,"unimplemented LDTLB accepted");
+    std::cout<<"PASS: 48 TRAPA/RTE/SLEEP comparisons; unsupported LDTLB rejected\n";
+}
+static Api* irq_api=nullptr;
+static const void* irq_code=nullptr;
+static System* irq_system=nullptr;
+static void native_irq_handler(sh4::Ctx& c,Memory& m){
+    require(irq_system&&irq_api&&irq_code&&&c==&irq_system->ctx&&&m==&irq_system->memory,"native handler context");
+    require(execute_live(*irq_api,irq_code,*irq_system)==10,"native handler RTE");
+}
+static void test_native_irq(Api& api){
+    constexpr uint16_t first[]={0x7001,0x0009},second[]={0x7002,0x0009};
+    constexpr uint16_t handler[]={0x2122,0x002b,0x0009};
+    constexpr uint16_t switching[]={0x2122,0x434e,0x002b,0x0009};
+    void* a=api.compile(first,2);void* b=api.compile(second,2);
+    void* h=api.compile(handler,3);void* sw=api.compile(switching,4);
+    require(a&&b&&h&&sw,"native IRQ compile");
+    constexpr uint32_t pc=0x8c010000,vbr=0x8c040000,mmio=0x005f7000;
+    const sh4::FunctionEntry entry{vbr+0x600,native_irq_handler};
+    sh4::register_functions(&entry,1);
+    irq_api=&api;
+    for(unsigned trial=0;trial<32;++trial){
+        const bool switching_task=trial>=16;
+        System sys;sys.install();sys.interpret_all=false;
+        auto& ctx=sys.ctx;Ack ack(sys);sys.memory.map_mmio(mmio,mmio+4,&ack);
+        irq_code=switching_task?sw:h;irq_system=&sys;
+        ctx.pc=pc;ctx.vbr=vbr;ctx.r[0]=trial;ctx.r[15]=0x8c0ff000;
+        ctx.sr=sh4::SR_MD;ctx.next_event=2;ctx.r_bank[1]=mmio;ctx.r_bank[2]=1;
+        ctx.r_bank[3]=pc+0x200;
+        auto id=sys.sched.add("native-handler-irq",[&](uint64_t,uint64_t){sys.intc.set_pending(sh4::Irq::Irl9,true);});
+        sys.sched.request(id,2);
+        require(execute_live(api,a,sys)==0&&ctx.pc==pc+4,"native IRQ first block");
+        bool redirected=false;
+        try{sys.on_poll(ctx,sys.memory);}catch(const sh4::NonLocalReturn& n){
+            require(switching_task&&n.pc==pc+0x200,"unexpected context switch");ctx.pc=n.pc;redirected=true;
+        }
+        require(sys.interrupts_delivered==1&&ack.count==1&&sys.nesting==0&&sys.frame_pcs.empty(),"native IRQ delivered");
+        require(redirected==switching_task&&ctx.pc==(switching_task?pc+0x200:pc+4),"native IRQ resume PC");
+        require(ctx.r[0]==trial+1&&ctx.sr==sh4::SR_MD,"native IRQ restored bank");
+        require(execute_live(api,b,sys)==0&&ctx.r[0]==trial+3,"native IRQ resumed block");
+        irq_system=nullptr;irq_code=nullptr;
+    }
+    irq_api=nullptr;
+    for(void* code:{a,b,h,sw})api.free_code(code);
+    std::cout<<"PASS: 32 fully native IRQ handlers, including 16 nonlocal context switches\n";
+}
+
 int main(int argc,char** argv){
     try{
         require(argc==2,"usage: runtime-bridge-test <shared-library>");
@@ -417,6 +538,8 @@ int main(int argc,char** argv){
         test_irq_boundary(api);
         test_fpu_services(api);
         test_reset_fpscr(api);
+        test_control_actions(api);
+        test_native_irq(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
