@@ -10,7 +10,7 @@ namespace ray2dream::cranelift {
 // The caller owns Api and must keep it alive longer than the plan.
 class BlockPlan {
 public:
-    enum class Stop { ReachedEnd, Budget, Missing, Changed, Fault, ExceptionReturn };
+    enum class Stop { ReachedEnd, Budget, Missing, Changed, Fault, ExceptionReturn, DiscoveryLimit, DiscoveryRejected };
     struct Result { Stop stop; size_t blocks; int native_status=0; };
     explicit BlockPlan(Api& api):api_(api){}
     BlockPlan(const BlockPlan&)=delete;
@@ -20,6 +20,10 @@ public:
     std::vector<DiscoveryEntry> discover_and_prepare(System& sys,uint32_t base,size_t count,
         const std::vector<uint32_t>& seeds,size_t limit);
     Result run(System& sys,uint32_t end,size_t budget);
+    // Explicitly opt in to incremental discovery on a missing PC, inside the original image only.
+    // Never retry a block that executed and faulted, or one whose signature changed.
+    Result run_resolving(System& sys,uint32_t end,size_t budget,size_t extension_budget);
+    size_t extensions()const noexcept{return extensions_;}
     size_t compilations()const noexcept{return compilations_;}
     size_t size()const noexcept{return entries_.size();}
 private:
@@ -28,6 +32,9 @@ private:
     Api& api_;
     std::map<uint32_t,Entry> entries_;
     size_t compilations_=0;
+    uint32_t image_base_=0;
+    size_t image_count_=0,discovery_limit_=0,extensions_=0;
+    std::vector<uint32_t> seeds_;
     static bool snapshot(System& sys,uint32_t pc,size_t count,std::vector<uint16_t>& out,size_t max_count=64);
 };
 }

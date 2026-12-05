@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "block_plan.h"
 #include <utility>
+#include <algorithm>
 namespace ray2dream::cranelift {
 bool BlockPlan::snapshot(System& sys,uint32_t pc,size_t count,std::vector<uint16_t>& out,size_t max_count){
     constexpr uint32_t base=0x8c000000u;
@@ -40,6 +41,9 @@ std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t
     if(api_.plan_copy(report.get(),entries.data(),entries.size())!=0)
         throw std::runtime_error("cannot copy discovery report");
     BlockPlan staged(api_);
+    // Reuse compiled code for identical blocks, even when a new entry forces other blocks to split.
+    // Move ownership only after every new block has compiled.
+    auto next_seeds=seeds;
     for(const auto& item:entries){
         if(item.kind>DiscoveryEntry::RuntimeControl)
             throw std::runtime_error("invalid discovery report kind");
@@ -50,15 +54,28 @@ std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t
         if(item.words==0||item.words>64||item.pc<base||((item.pc-base)&1u)||
            uint64_t(item.pc-base)/2+item.words>image.size())
             throw std::runtime_error("invalid discovered block range");
-        if(staged.entries_.count(item.pc)||!staged.prepare(sys,item.pc,item.words))
-            throw std::runtime_error("discovered block compilation failed");
-        const auto& actual=staged.entries_.at(item.pc).words;
+        if(staged.entries_.count(item.pc))throw std::runtime_error("duplicate discovered block");
+        std::vector<uint16_t> actual;
+        if(!snapshot(sys,item.pc,item.words,actual))
+            throw std::runtime_error("discovered block outside RAM");
         const size_t offset=(item.pc-base)/2;
         for(size_t i=0;i<actual.size();++i)
             if(actual[i]!=image[offset+i])throw std::runtime_error("RAM changed during discovery");
+        auto old=entries_.find(item.pc);
+        if(old!=entries_.end()&&old->second.words==actual){
+            staged.entries_.emplace(item.pc,Entry{std::move(actual),Code(nullptr,api_.free_code)});
+        }else{
+            Code code(api_.compile(actual.data(),actual.size()),api_.free_code);
+            if(!code)throw std::runtime_error("discovered block compilation failed");
+            staged.entries_.emplace(item.pc,Entry{std::move(actual),std::move(code)});
+            ++staged.compilations_;
+        }
     }
+    for(auto& [pc,item]:staged.entries_)
+        if(!item.code)item.code=std::move(entries_.at(pc).code);
     entries_=std::move(staged.entries_);
     compilations_+=staged.compilations_;
+    image_base_=base;image_count_=count;discovery_limit_=limit;seeds_=std::move(next_seeds);
     return entries;
 }
 BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget){
@@ -81,6 +98,32 @@ BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget){
         if(status==10)return {Stop::ExceptionReturn,done,status};
         // No interpreter retry: a failed block may already have written memory.
         if(status!=0)return {Stop::Fault,done,status};
+    }
+}
+BlockPlan::Result BlockPlan::run_resolving(System& sys,uint32_t end,size_t budget,size_t extension_budget){
+    size_t done=0,attempted=0;
+    while(true){
+        auto result=run(sys,end,budget-done);
+        done+=result.blocks;result.blocks=done;
+        if(result.stop!=Stop::Missing)return result;
+        const auto pc=sys.ctx.pc;
+        if(!image_count_||(pc&1u)||pc<image_base_||
+            uint64_t(pc-image_base_)/2>=image_count_)return result;
+        if(attempted==extension_budget)return {Stop::DiscoveryLimit,done};
+        // Re-running discovery with all known seeds rejects an indirect transfer into
+        // a known delay slot and splits earlier blocks when a new valid leader appears.
+        auto seeds=seeds_;
+        if(std::find(seeds.begin(),seeds.end(),pc)!=seeds.end())
+            return {Stop::DiscoveryRejected,done};
+        seeds.push_back(pc);
+        ++attempted;
+        try{
+            discover_and_prepare(sys,image_base_,image_count_,seeds,discovery_limit_);
+        }catch(const std::runtime_error&){
+            return {Stop::DiscoveryRejected,done};
+        }
+        ++extensions_;
+        if(!entries_.count(pc))return {Stop::DiscoveryRejected,done};
     }
 }
 }

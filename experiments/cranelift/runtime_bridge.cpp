@@ -366,6 +366,55 @@ static void test_discovery_bridge(Api& api){
     std::cout<<"PASS: Rust discovery to C++ RAM plan, transactional preparation and native execution\n";
 }
 
+static void test_indirect_discovery(Api& api){
+    constexpr uint32_t pc=0x8c010000;
+    // JSR @R1; NOP; ADD #2,R0; BRA end; NOP; data; ADD #5,R0; RTS; NOP.
+    constexpr uint16_t words[]={0x410b,0x0009,0x7002,0xa004,0x0009,0xffff,0x7005,0x000b,0x0009};
+    constexpr uint32_t end=pc+sizeof(words);
+    System sys;sys.install();
+    for(size_t i=0;i<std::size(words);++i)sys.memory.write16(pc+2*i,words[i]);
+    auto init=[&](uint32_t target){
+        sys.ctx.pc=pc;sys.ctx.r[0]=0;sys.ctx.r[1]=target;sys.ctx.pr=0;
+        sys.ctx.cycles=0;sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+    };
+    init(pc+12);
+    BlockPlan plan(api);
+    plan.discover_and_prepare(sys,pc,std::size(words),{pc},64);
+    require(plan.size()==2&&plan.compilations()==2,"initial indirect plan");
+    auto limited=plan.run_resolving(sys,end,16,0);
+    require(limited.stop==BlockPlan::Stop::DiscoveryLimit&&limited.blocks==1&&
+        sys.ctx.pc==pc+12&&sys.ctx.r[0]==0,"indirect discovery limit");
+    auto result=plan.run_resolving(sys,end,16,1);
+    require(result.stop==BlockPlan::Stop::ReachedEnd&&result.blocks==2&&sys.ctx.r[0]==7,
+        "indirect discovery execution");
+    require(plan.extensions()==1&&plan.compilations()==3&&plan.size()==3,
+        "existing code not reused");
+    const auto expected=pack(sys.ctx);
+    init(pc+12);
+    auto again=plan.run_resolving(sys,end,16,0);
+    require(again.stop==BlockPlan::Stop::ReachedEnd&&again.blocks==3&&plan.compilations()==3,
+        "indirect target not cached");
+    init(pc+12);
+    devinterp::Options opts;opts.call_translated=false;opts.max_instructions=8;
+    devinterp::Stats stats;
+    auto stop=devinterp::run(sys.ctx,sys.memory,0xffffffffu,opts,&stats);
+    require(stop==devinterp::Stop::StepLimit&&stats.instructions==8&&sys.ctx.pc==end,
+        "indirect oracle stop");
+    auto actual=pack(sys.ctx);
+    for(unsigned i=0;i<70;++i)require(actual.regs[i]==expected.regs[i],"indirect oracle register");
+    require(actual.cycles==expected.cycles,"indirect oracle cycles");
+    init(pc+2);
+    auto bad=plan.run_resolving(sys,end,16,1);
+    require(bad.stop==BlockPlan::Stop::DiscoveryRejected&&bad.blocks==1&&plan.size()==3,
+        "indirect delay slot accepted");
+    init(0x005f7000);
+    require(plan.run_resolving(sys,end,16,1).stop==BlockPlan::Stop::Missing,"out-of-image target accepted");
+    init(pc+10);
+    require(plan.run_resolving(sys,end,16,1).stop==BlockPlan::Stop::DiscoveryRejected,
+        "unsupported indirect target accepted");
+    std::cout<<"PASS: indirect RAM targets, bounded incremental discovery, code reuse and rejection guards\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -430,6 +479,7 @@ int main(int argc,char** argv){
         test_native_irq(api);
         test_block_plan(api);
         test_discovery_bridge(api);
+        test_indirect_discovery(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
