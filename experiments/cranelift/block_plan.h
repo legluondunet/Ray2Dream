@@ -12,7 +12,7 @@ namespace ray2dream::cranelift {
 class BlockPlan {
 public:
     enum class Stop { ReachedEnd, Budget, Missing, Changed, Fault, ExceptionReturn, DiscoveryLimit, DiscoveryRejected };
-    struct Result { Stop stop; size_t blocks; int native_status=0; size_t services=0; };
+    struct Result { Stop stop; size_t blocks; int native_status=0; size_t services=0; size_t discoveries=0; };
     explicit BlockPlan(Api& api):api_(api){}
     BlockPlan(const BlockPlan&)=delete;
     BlockPlan& operator=(const BlockPlan&)=delete;

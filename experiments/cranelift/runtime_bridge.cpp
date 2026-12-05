@@ -2,6 +2,7 @@
 #include "bridge_runtime.h"
 #include "block_plan.h"
 #include "boot_probe.h"
+#include "multi_plan.h"
 #include <string_view>
 #include "dream/runtime/hle/bios.h"
 #include "dream/runtime/devinterp/interpreter.h"
@@ -538,6 +539,54 @@ static void test_boot_image(Api& api){
     std::cout<<"PASS: synthetic boot image, Katana initial state and native entry/return without external compiler\n";
 }
 
+static void test_relocated_code(Api& api){
+    constexpr uint32_t pc=0x8c010000,reloc=0x8c000600;
+    // Guest writes an initially absent RAM routine then calls it indirectly.
+    constexpr uint16_t words[]={0x2122,0x2452,0x410b,0x0009,0x7002,0xa000,0x0009};
+    constexpr uint32_t end=pc+sizeof(words);
+    System sys;sys.install();
+    for(size_t i=0;i<std::size(words);++i)sys.memory.write16(pc+2*i,words[i]);
+    auto init=[&]{
+        sys.ctx.pc=pc;sys.ctx.pr=0;sys.ctx.r[0]=0;
+        sys.ctx.r[1]=reloc;sys.ctx.r[2]=0x000b7005;
+        sys.ctx.r[4]=reloc+4;sys.ctx.r[5]=0x00090009;
+        sys.ctx.cycles=0;sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+        sys.memory.write32(reloc,0xffffffff);sys.memory.write32(reloc+4,0xffffffff);
+    };
+    init();
+    MultiPlan plan(api);
+    plan.add_range(pc,std::size(words),64);
+    plan.add_range(reloc,4,16);
+    bool rejected=false;
+    try{plan.add_range(pc+2,2,16);}catch(const std::runtime_error&){rejected=true;}
+    require(rejected,"overlapping range accepted");
+    plan.prepare(sys,pc,{pc});
+    require(plan.compilations()==2,"relocation compiled before copy");
+    auto limited=plan.run(sys,end,16,0);
+    require(limited.stop==MultiPlan::Stop::DiscoveryLimit&&limited.blocks==1&&
+        sys.ctx.pc==reloc&&sys.memory.read32(reloc)==0x000b7005,"relocation discovery budget");
+    auto done=plan.run(sys,end,16,1);
+    require(done.stop==MultiPlan::Stop::ReachedEnd&&done.blocks==2&&done.discoveries==1&&
+        sys.ctx.r[0]==7&&plan.compilations()==3,"relocated native routine");
+    const auto expected=pack(sys.ctx);
+    init();
+    auto again=plan.run(sys,end,16,0);
+    require(again.stop==MultiPlan::Stop::ReachedEnd&&again.blocks==3&&
+        again.discoveries==0&&plan.compilations()==3,"relocated routine reuse");
+    init();
+    devinterp::Options opts;opts.call_translated=false;opts.max_instructions=10;
+    devinterp::Stats stats;
+    auto ref=devinterp::run(sys.ctx,sys.memory,0xffffffffu,opts,&stats);
+    require(ref==devinterp::Stop::StepLimit&&stats.instructions==10&&sys.ctx.pc==end,
+        "relocated oracle stop");
+    auto actual=pack(sys.ctx);
+    for(unsigned i=0;i<70;++i)require(actual.regs[i]==expected.regs[i],"relocated oracle registers");
+    require(actual.cycles==expected.cycles,"relocated oracle cycles");
+    sys.ctx.pc=reloc;sys.memory.write16(reloc,0x7006);
+    require(plan.run(sys,end,16,1).stop==MultiPlan::Stop::Changed,"changed relocation retried");
+    std::cout<<"PASS: guest-written relocated code, multi-range dispatch, shared budget and native code reuse\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -611,6 +660,7 @@ int main(int argc,char** argv){
         test_bios_dispatch(api);
         test_discovered_irq(api);
         test_boot_image(api);
+        test_relocated_code(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

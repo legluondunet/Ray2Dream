@@ -10,7 +10,7 @@ target_compile_features(sh4-oracle PRIVATE cxx_std_20)
 target_link_libraries(sh4-oracle PRIVATE dream::runtime dream::sh4dec)
 
 set(RAY2DREAM_BOOT_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/../../native/patches")
-set(RAY2DREAM_BRIDGE_SOURCES runtime_bridge.cpp bridge_runtime.cpp block_plan.cpp boot_probe.cpp
+set(RAY2DREAM_BRIDGE_SOURCES runtime_bridge.cpp bridge_runtime.cpp block_plan.cpp multi_plan.cpp boot_probe.cpp
   "${RAY2DREAM_BOOT_PATCHES}/direct_boot.cpp")
 add_executable(runtime-bridge-test ${RAY2DREAM_BRIDGE_SOURCES})
 target_include_directories(runtime-bridge-test PRIVATE "${RAY2DREAM_BOOT_PATCHES}")

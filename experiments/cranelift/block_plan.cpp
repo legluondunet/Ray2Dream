@@ -133,26 +133,27 @@ BlockPlan::Result BlockPlan::run_resolving(System& sys,uint32_t end,size_t budge
         auto result=run(sys,end,budget-done-services,bios);
         done+=result.blocks;result.blocks=done;
         services+=result.services;result.services=services;
+        result.discoveries=attempted;
         if(result.stop!=Stop::Missing)return result;
         const auto pc=sys.ctx.pc;
         if(pc>=hle::Bios::kHookSystem&&pc<=hle::Bios::kHookGd2)return result;
         if(!image_count_||(pc&1u)||pc<image_base_||
             uint64_t(pc-image_base_)/2>=image_count_)return result;
-        if(attempted==extension_budget)return {Stop::DiscoveryLimit,done,0,services};
+        if(attempted==extension_budget)return {Stop::DiscoveryLimit,done,0,services,attempted};
         // Re-running discovery with all known seeds rejects an indirect transfer into
         // a known delay slot and splits earlier blocks when a new valid leader appears.
         auto seeds=seeds_;
         if(std::find(seeds.begin(),seeds.end(),pc)!=seeds.end())
-            return {Stop::DiscoveryRejected,done,0,services};
+            return {Stop::DiscoveryRejected,done,0,services,attempted};
         seeds.push_back(pc);
         ++attempted;
         try{
             discover_and_prepare(sys,image_base_,image_count_,seeds,discovery_limit_);
         }catch(const std::runtime_error&){
-            return {Stop::DiscoveryRejected,done,0,services};
+            return {Stop::DiscoveryRejected,done,0,services,attempted};
         }
         ++extensions_;
-        if(!entries_.count(pc))return {Stop::DiscoveryRejected,done,0,services};
+        if(!entries_.count(pc))return {Stop::DiscoveryRejected,done,0,services,attempted};
     }
 }
 void BlockPlan::run_exception(System& sys,size_t budget,size_t extension_budget,hle::Bios* bios){
