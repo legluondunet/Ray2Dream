@@ -1536,6 +1536,11 @@ namespace dream::sh4 { bool select_ray2dream_region(std::string_view product); }
 #include "boot_probe.h"
 #endif
 int main(int argc, char** argv) {
+#ifdef RAY2DREAM_CRANELIFT
+    // Fixed built-in test only; never accepts external bytes or a replacement game image.
+    const bool synthetic_runtime=argc==2&&!std::strcmp(argv[1],"--self-test-runtime");
+    if(synthetic_runtime)argc=1;
+#endif
     std::string config, report, sample_file, dump;
     std::filesystem::path state_dir="savestates";
     unsigned state_slot=0; int state_request=0; bool fast_forward=false;
@@ -1758,6 +1763,7 @@ int main(int argc, char** argv) {
                       "  --disc FILE   select original CHD\n"
                       "  --check-disc  verify and identify only\n"
                       "  --headless    run without a Vulkan window\n"
+                      "  --self-test-runtime  built-in synthetic device integration test\n"
                       "  --max-frames N / --max-seconds S / --stop-on-ta\n"
                       "  --report FILE  diagnostic report\n"
                       "  --vmu FILE     explicitly choose a memory card\n"
@@ -1795,6 +1801,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,"--config cannot be combined with direct boot options\n");return 2;
     }
     if (direct) window_mode=!direct_headless && !check_disc;
+#ifdef RAY2DREAM_CRANELIFT
+    if(synthetic_runtime){window_mode=false;no_audio=true;rtc_seed=1;}
+#endif
 #else
     if (config.empty()) {
         std::fprintf(stderr, "--config is required\n");
@@ -1820,6 +1829,18 @@ int main(int argc, char** argv) {
     std::string err;
     std::unique_ptr<dream::gdrom::Disc> disc;
     std::vector<char> bytes;
+#ifdef RAY2DREAM_CRANELIFT
+    if(synthetic_runtime){
+        cfg.id="cranelift_synthetic";cfg.product="SYNTHETIC";cfg.region="USA";
+        cfg.title="Synthetic runtime fixture";cfg.load_address=cfg.entry=0x8c010000;
+        cfg.link_address=0x0c010000;
+        // MOV.L @(1,PC),R1; MOV.L @R1,R0; RTS; NOP; literal PVR ID register.
+        // This is an independently authored six-word fixture, not original game code.
+        for(uint16_t word:{0xd101,0x6012,0x000b,0x0009,0x8000,0x005f}){
+            bytes.push_back(char(word&0xff));bytes.push_back(char(word>>8));
+        }
+    } else
+#endif
 #ifdef RAY2DREAM_DIRECT_BOOT
     if (direct) {
         try {
@@ -3072,5 +3093,15 @@ int main(int argc, char** argv) {
     }
     if (stop_on_ta && !reached_ta && rc == 0)
         rc = 1;
+#ifdef RAY2DREAM_CRANELIFT
+    if(synthetic_runtime){
+        const bool ok=rc==0&&sys.ctx.pc==0xac00043c&&sys.ctx.r[0]==0x17fd11dbu&&
+            sys.memory.faults().total()==0&&sys.interpreter_runs==0&&
+            sys.interpreted_instructions==0;
+        std::printf("FULL_RUNTIME_SYNTHETIC=%s PVR_ID=%08x PC=%08x\n",
+            ok?"PASS":"FAIL",sys.ctx.r[0],sys.ctx.pc);
+        return ok?0:1;
+    }
+#endif
     return rc;
 }

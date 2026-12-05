@@ -109,6 +109,8 @@ jobs:
           "$isolated/runtime-bridge-static-test" | tee -a probe-report.txt
           echo 'PASS: static Rust/C++ executable tested without bridge shared library' | tee -a probe-report.txt
           ./oracle-build/ray2dream-cranelift-boot --help
+          ./oracle-build/ray2dream-cranelift-boot --self-test-runtime | tee -a probe-report.txt
+          grep -F 'FULL_RUNTIME_SYNTHETIC=PASS' probe-report.txt
           printf 'not a CHD' > "$isolated/invalid.chd"
           rc=0
           ./oracle-build/ray2dream-cranelift-boot --check-disc --disc "$isolated/invalid.chd" || rc=$?
@@ -150,6 +152,8 @@ jobs:
           'PASS: static Rust/C++ executable tested without bridge DLL' | Tee-Object -FilePath probe-report.txt -Append
           & ./static-build/Release/ray2dream-cranelift-boot.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-runtime | Tee-Object -FilePath probe-report.txt -Append
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'FULL_RUNTIME_SYNTHETIC=PASS' probe-report.txt)) { throw 'Synthetic full runtime failed' }
           $invalid = Join-Path $isolated 'invalid.chd'
           Set-Content -LiteralPath $invalid -Value 'not a CHD'
           & ./static-build/Release/ray2dream-cranelift-boot.exe --check-disc --disc $invalid
@@ -184,6 +188,7 @@ jobs:
           cmake --build oracle-build --target ray2dream-cranelift-boot Ray2DreamPixelSortProbe --parallel 3
           ./oracle-build/ray2dream-cranelift-boot --help | tee frontend-help.txt
           grep -F 'Vulkan/SDL3 frontend compiled in' frontend-help.txt
+          ./oracle-build/ray2dream-cranelift-boot --self-test-runtime | tee -a probe-report.txt
           ldd ./oracle-build/ray2dream-cranelift-boot | tee frontend-dependencies.txt
           if grep -Ei 'libSDL3|libray2dream_cranelift_bridge|not found' frontend-dependencies.txt; then exit 1; fi
           echo 'PASS: static SDL3 and Rust graphical frontend linked (Linux)' | tee -a probe-report.txt
@@ -230,6 +235,8 @@ jobs:
           $env:PATH = "$prefix/bin;$env:PATH"
           & ./static-build/Release/ray2dream-cranelift-boot.exe --help | Tee-Object -FilePath frontend-help.txt
           if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'Vulkan/SDL3 frontend compiled in' frontend-help.txt)) { throw 'Graphical frontend help check failed' }
+          & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-runtime | Tee-Object -FilePath probe-report.txt -Append
+          if ($LASTEXITCODE -ne 0) { throw 'Graphical build synthetic runtime failed' }
           'PASS: static SDL3 and Rust graphical frontend linked (Windows)' | Tee-Object -FilePath probe-report.txt -Append
       - name: Upload experiment results (no combined binary pending license review)
         uses: actions/upload-artifact@v4

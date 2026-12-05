@@ -183,3 +183,7 @@ The verified CHD boot paths now register validated main and relocation RAM range
 ## Prototype 47: bounded rebuilding of changed lazy blocks
 
 Lazy dispatch now distinguishes a pre-execution RAM signature mismatch from a fault after execution. It can discard and recompile a stale entry under the existing discovery budget; it never retries a partially executed block. Delay-slot ownership is tracked per compiled entry, including overlapping prefixes; a changed owner is invalidated before a previously known slot is accepted. Static plans retain their explicit Changed stop. The fixture checks the zero-budget stop, subsequent rebuild, unchanged delay-slot rejection, and execution of a former slot after the branch has been replaced. This covers simple guest overlays, not arbitrary asynchronous self-modifying code or MMU remapping.
+
+## Prototype 48: full launcher execution of a built-in hardware fixture
+
+Adds an exact-argument `--self-test-runtime` mode to the experimental executable. Its fixed six-word independently authored program reads the PowerVR ID register via the real Test 56 device mapping and returns through the initial guest PR. The test checks the result, PC, zero bus faults and zero interpreter activity. It uses no external disc or arbitrary replacement image, writes no game data, and runs headlessly with audio playback disabled. CI runs it in both headless and graphical builds. Unlike the earlier library fixtures, this exercises the actual complete launcher/runtime assembly. It does not validate any original game execution or physical GPU.
