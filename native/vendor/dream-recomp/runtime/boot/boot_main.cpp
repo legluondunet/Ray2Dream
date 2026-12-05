@@ -1522,13 +1522,18 @@ void usage(const char* argv0, std::FILE* out) {
         argv0);
 }
 
-#ifdef RAY2DREAM_MULTI_REGION
+#if defined(RAY2DREAM_MULTI_REGION) || defined(RAY2DREAM_CRANELIFT)
 #include <string_view>
 #include "realtime_pacer.hpp"
+#endif
 #ifdef RAY2DREAM_DIRECT_BOOT
 #include "direct_boot.hpp"
 #endif
+#ifdef RAY2DREAM_MULTI_REGION
 namespace dream::sh4 { bool select_ray2dream_region(std::string_view product); }
+#endif
+#ifdef RAY2DREAM_CRANELIFT
+#include "boot_probe.h"
 #endif
 int main(int argc, char** argv) {
     std::string config, report, sample_file, dump;
@@ -1761,6 +1766,9 @@ int main(int argc, char** argv) {
     }
 #ifdef RAY2DREAM_DIRECT_BOOT
     const bool direct=config.empty();
+#ifdef RAY2DREAM_CRANELIFT
+    if(!direct){std::fprintf(stderr,"Experimental Cranelift boot requires a verified original CHD, not --config\n");return 2;}
+#endif
     if (!direct && (!original_disc.empty() || check_disc || direct_headless)) {
         std::fprintf(stderr,"--config cannot be combined with direct boot options\n");return 2;
     }
@@ -1803,9 +1811,11 @@ int main(int argc, char** argv) {
             cfg=std::move(original.config);bytes=std::move(original.boot);cfg.disc_image=path;
             std::printf("Ray2Dream original CHD: %s (%s), IP.BIN and 1ST_READ.BIN SHA256 verified\n", original.region.c_str(),cfg.product.c_str());
             if(check_disc) {
+#ifdef RAY2DREAM_MULTI_REGION
                 if (!dream::sh4::select_ray2dream_region(cfg.product)) {
                     std::fprintf(stderr,"Unsupported Ray2Dream translation product: %s\n",cfg.product.c_str());return 2;
                 }
+#endif
                 return 0;
             }
             const auto paths=ray2dream::storage_paths(directory);
@@ -1834,7 +1844,7 @@ int main(int argc, char** argv) {
         if(!in){std::fprintf(stderr,"cannot read %s\n",cfg.binary_path.string().c_str());return 2;}
         bytes.assign(std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>());
     }
-#ifdef RAY2DREAM_DIRECT_BOOT
+#if defined(RAY2DREAM_DIRECT_BOOT) && defined(RAY2DREAM_MULTI_REGION)
     if (direct && !dream::sh4::select_ray2dream_region(cfg.product)) {
         std::fprintf(stderr, "Unsupported Ray2Dream translation product: %s\n", cfg.product.c_str());return 2;
     }
@@ -2652,17 +2662,28 @@ int main(int argc, char** argv) {
     (void)replay_self_check;
     (void)replay_only;
 #endif
+#ifdef RAY2DREAM_CRANELIFT
+    if(interpret_all||replay_all||replay_self_check||!replay_only.empty()){
+        std::fprintf(stderr,"Interpreter/replay options are unavailable in this native-only experiment\n");return 2;
+    }
+    sys.native_only=true;
+#else
     dream::sh4::GuestFn entry = dream::sh4::find_function(cfg.entry);
     if (!entry) {
         std::fprintf(stderr, "no translated function at entry 0x%08x\n", cfg.entry);
         return 2;
     }
+#endif
     dream::StateCodec state_codec{sys,bios,pvr,dmac,sysblock,g2,maple,*pad_ptr,card_ptr,aica,aica_rtc,
         {&g1,&pvrdma,&dma_triggers,&bsc,&ubc,&cpg,&rtc},dream::state_hash(bytes.data(),bytes.size())^dream::state_hash(cfg.product.data(),cfg.product.size())};
     const auto env_frame=[](const char* key) { const char* value=std::getenv(key);return value?std::strtoull(value,nullptr,10):0ull; };
     const auto auto_save=env_frame("RAY2DREAM_STATE_SAVE_AT"), auto_load=env_frame("RAY2DREAM_STATE_LOAD_AT");
     bool did_save=false,did_load=false;
-    if(!interpret_all && !replay_all && !replay_self_check && replay_only.empty()) sys.checkpoint=[&]() {
+    if(
+#ifdef RAY2DREAM_CRANELIFT
+        false && // persistent savestate compatibility is not validated for this backend
+#endif
+        !interpret_all && !replay_all && !replay_self_check && replay_only.empty()) sys.checkpoint=[&]() {
         const auto frame=sys.spg.frames();
         if(auto_save && !did_save && frame>=auto_save) { did_save=true;state_request=1; }
         if(auto_load && !did_load && frame>=auto_load) { did_load=true;state_request=2; }
@@ -2696,11 +2717,44 @@ int main(int argc, char** argv) {
 #endif
         return request==2;
     };
+#ifdef RAY2DREAM_CRANELIFT
+    std::printf("Experimental Cranelift backend: save states disabled; bounded headless run\n");
+#else
     std::printf("F5 saves state, F8 loads state, F6/F7 select slot, hold F4 for fast forward\n");
+#endif
     const char* stop = "returned from the entry function";
     int rc = 0;
     const auto t0 = std::chrono::steady_clock::now();
     try {
+#ifdef RAY2DREAM_CRANELIFT
+        {
+            using namespace ray2dream::cranelift;
+            Api api(nullptr);
+            MultiPlan plan(api);
+            const BootImage image{cfg.load_address,cfg.entry,bytes.size()/2};
+            if(bytes.empty()||(bytes.size()&1u))throw std::runtime_error("invalid boot image size");
+            prepare_boot_plan(plan,sys,image,boot_plan_config(cfg,image));
+            const uint32_t end=sys.ctx.pr;
+            // Each slice has a bounded dispatch/discovery budget. On a nonlocal
+            // return, the next slice resumes at the new PC, not the old C++ frame.
+            bool returned=false;
+            for(unsigned slice=0;slice<256;++slice){
+                auto result=run_boot_probe(plan,sys,bios,end,4096,64);
+                if(result.redirected){
+                    if(result.redirect_pc==end){returned=true;break;}
+                    continue;
+                }
+                if(result.dispatch.stop==MultiPlan::Stop::ReachedEnd){returned=true;break;}
+                if(result.dispatch.stop==MultiPlan::Stop::Budget||
+                   result.dispatch.stop==MultiPlan::Stop::DiscoveryLimit)continue;
+                throw std::runtime_error("Cranelift dispatch stopped at PC "+std::to_string(sys.ctx.pc)+
+                    ", reason "+std::to_string(static_cast<int>(result.dispatch.stop))+
+                    ", native status "+std::to_string(result.dispatch.native_status));
+            }
+            if(!returned)stop="Cranelift diagnostic slice limit";
+            std::printf("Cranelift compiled blocks: %zu\n",plan.compilations());
+        }
+#else
 #ifdef DREAM_DEV_INTERPRETER
         if (interpret_all) {
             // Everything interpreted: the translated code is never entered, so a divergence
@@ -2735,6 +2789,7 @@ int main(int argc, char** argv) {
             (void)entry;
             dream::sh4::run_guest(sys.ctx, sys.memory, cfg.entry);
         }
+#endif
     } catch (const StopRun& s) {
         stop = s.why;
     } catch (const std::exception& e) {

@@ -709,6 +709,20 @@ static void test_deferred_device_stop(Api& api){
     std::cout<<"PASS: typed device/scheduler stop deferred until C++ boundary; native block halted and guard restored\n";
 }
 
+static void test_native_only_guard(){
+    System sys;sys.install();sys.native_only=true;
+    for(bool resume:{false,true}){
+        bool stopped=false;
+        try{
+            if(resume)sys.on_resume(sys.ctx,sys.memory,0x8c010000);
+            else sys.on_untranslated(sys.ctx,sys.memory,0x8c010000);
+        }catch(const UntranslatedCall&){stopped=true;}
+        require(stopped,"unexpected interpreter fallback in native-only mode");
+    }
+    require(sys.interpreter_runs==0&&sys.interpreted_instructions==0,"native-only interpreter counters");
+    std::cout<<"PASS: native-only runtime rejects unexpected legacy calls and resumes\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -790,6 +804,7 @@ int main(int argc,char** argv){
         test_relocated_irq(api);
         test_boot_metadata(api);
         test_deferred_device_stop(api);
+        test_native_only_guard();
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

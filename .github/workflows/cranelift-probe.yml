@@ -93,13 +93,19 @@ jobs:
           cmake -S experiments/cranelift -B oracle-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DRAY2DREAM_BRIDGE_STATIC_LIBRARY="$PWD/experiments/cranelift/target/release/libray2dream_cranelift_bridge.a" \
             -DRAY2DREAM_BRIDGE_NATIVE_LIBS="$RUST_NATIVE_LIBS"
-          cmake --build oracle-build --target runtime-bridge-static-test --parallel 3
+          cmake --build oracle-build --target runtime-bridge-static-test ray2dream-cranelift-boot --parallel 3
           isolated=$(mktemp -d)
           cp oracle-build/runtime-bridge-static-test "$isolated/"
           ldd "$isolated/runtime-bridge-static-test" | tee static-dependencies.txt
           if grep -F 'libray2dream_cranelift_bridge' static-dependencies.txt; then exit 1; fi
           "$isolated/runtime-bridge-static-test" | tee -a probe-report.txt
           echo 'PASS: static Rust/C++ executable tested without bridge shared library' | tee -a probe-report.txt
+          ./oracle-build/ray2dream-cranelift-boot --help
+          printf 'not a CHD' > "$isolated/invalid.chd"
+          if ./oracle-build/ray2dream-cranelift-boot --check-disc --disc "$isolated/invalid.chd"; then
+            echo 'Invalid original accepted'; exit 1
+          fi
+          echo 'PASS: full headless Cranelift boot executable built without generated game code; invalid CHD rejected' | tee -a probe-report.txt
       - name: Static Rust backend on Windows (MSVC)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -124,7 +130,7 @@ jobs:
           $resolvedNativeLibs = $nativeLibs -join ';'
           cmake -S experiments/cranelift -B static-build -G 'Visual Studio 17 2022' -A x64 "-DRAY2DREAM_BRIDGE_STATIC_LIBRARY=$archive" "-DRAY2DREAM_BRIDGE_NATIVE_LIBS=$resolvedNativeLibs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build static-build --config Release --target runtime-bridge-static-test --parallel 3
+          cmake --build static-build --config Release --target runtime-bridge-static-test ray2dream-cranelift-boot --parallel 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $isolated = Join-Path $env:RUNNER_TEMP 'ray2dream-static-probe'
           New-Item -ItemType Directory -Force $isolated | Out-Null
@@ -132,6 +138,13 @@ jobs:
           & (Join-Path $isolated 'runtime-bridge-static-test.exe') | Tee-Object -FilePath probe-report.txt -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           'PASS: static Rust/C++ executable tested without bridge DLL' | Tee-Object -FilePath probe-report.txt -Append
+          & ./static-build/Release/ray2dream-cranelift-boot.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $invalid = Join-Path $isolated 'invalid.chd'
+          Set-Content -LiteralPath $invalid -Value 'not a CHD'
+          & ./static-build/Release/ray2dream-cranelift-boot.exe --check-disc --disc $invalid
+          if ($LASTEXITCODE -ne 2) { throw 'Expected invalid original to be rejected' }
+          'PASS: full headless Cranelift boot executable built without generated game code; invalid CHD rejected' | Tee-Object -FilePath probe-report.txt -Append
       - name: Upload experiment results (no combined binary pending license review)
         uses: actions/upload-artifact@v4
         with:

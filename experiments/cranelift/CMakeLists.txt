@@ -41,4 +41,19 @@ if(RAY2DREAM_BRIDGE_STATIC_LIBRARY)
   target_link_libraries(runtime-bridge-static-test PRIVATE dream::runtime dream::translator dream::sh4dec
     "${RAY2DREAM_BRIDGE_STATIC_LIBRARY}" ${_rust_libraries})
   target_link_options(runtime-bridge-static-test PRIVATE ${_rust_link_options})
+
+  # Full existing Test 56 device/runtime boot path, no generated game C++.
+  # CI builds this headless and never includes original game data or uploads it.
+  add_executable(ray2dream-cranelift-boot
+    "${DREAM_ROOT}/runtime/boot/boot_main.cpp"
+    bridge_runtime.cpp block_plan.cpp multi_plan.cpp boot_probe.cpp
+    "${RAY2DREAM_BOOT_PATCHES}/direct_boot.cpp")
+  target_include_directories(ray2dream-cranelift-boot PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${RAY2DREAM_BOOT_PATCHES}")
+  target_compile_definitions(ray2dream-cranelift-boot PRIVATE
+    RAY2DREAM_DIRECT_BOOT RAY2DREAM_CRANELIFT RAY2DREAM_BRIDGE_STATIC=1)
+  dream_target_defaults(ray2dream-cranelift-boot)
+  target_link_libraries(ray2dream-cranelift-boot PRIVATE dream::runtime dream::translator dream::sh4dec
+    "${RAY2DREAM_BRIDGE_STATIC_LIBRARY}" ${_rust_libraries})
+  target_link_options(ray2dream-cranelift-boot PRIVATE ${_rust_link_options})
 endif()

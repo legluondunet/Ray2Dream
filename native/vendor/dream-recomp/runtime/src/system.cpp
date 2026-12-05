@@ -167,6 +167,7 @@ void System::on_untranslated(sh4::Ctx& c, ::dream::Memory& m, std::uint32_t targ
 #ifdef DREAM_DEV_INTERPRETER
     // Run the untranslated code from memory until it returns to the caller's PR (or RTEs, for an
     // exception handler), calling translated functions natively on the way.
+    if(native_only)throw UntranslatedCall(target,c.pc,"unexpected legacy guest call in native-only mode");
     const std::uint32_t return_to = c.pr;
     c.pc = target;
     devinterp::Stats st;
@@ -189,6 +190,7 @@ void System::on_resume(sh4::Ctx& c, ::dream::Memory& m, std::uint32_t pc) {
 #ifdef DREAM_DEV_INTERPRETER
     // No return address to stop at: interpret until the run ends or the next non-local return
     // (which propagates to sh4::run_guest).
+    if(native_only)throw UntranslatedCall(pc,c.pc,"unexpected legacy guest resume in native-only mode");
     c.pc = pc;
     devinterp::Stats st;
     devinterp::run(c, m, 0xFFFFFFFFu, {}, &st);

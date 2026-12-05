@@ -75,6 +75,7 @@ public:
     std::uint64_t task_switch_rtes = 0;
     // Dev builds: deliver exception handlers through the interpreter too (launcher --interpret).
     bool interpret_all = false;
+    bool native_only = false; // experimental backend: reject unexpected legacy translation misses
     bool advancing_for_device = false;  // re-entrancy guard for the device-access clock advance
     std::vector<std::uint32_t> frame_pcs, frame_sps;
     std::vector<std::array<std::uint32_t, 4>> first_switches;  // from pc, from r15, to pc, to r15
