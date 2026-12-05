@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "bridge_runtime.h"
+#include "block_plan.h"
 #include "dream/runtime/devinterp/interpreter.h"
 
 using namespace dream;
@@ -297,6 +298,48 @@ static void test_native_irq(Api& api){
     std::cout<<"PASS: 32 fully native IRQ handlers, including 16 nonlocal context switches\n";
 }
 
+static void test_block_plan(Api& api){
+    constexpr uint32_t pc=0x8c010000;
+    constexpr uint16_t words[]={0xe103,0xe000,0x7001,0x4110,0x8bfc,
+        0xb002,0x0009,0xa003,0x0009,0x7005,0x000b,0x0009};
+    constexpr uint32_t end=pc+sizeof(words);
+    System sys;
+    auto init=[&](System& s){
+        s.ctx.pc=pc;s.ctx.next_event=std::numeric_limits<uint64_t>::max();
+        for(size_t i=0;i<std::size(words);++i)s.memory.write16(pc+2*i,words[i]);
+    };
+    init(sys);sys.install();
+    BlockPlan plan(api);
+    require(!plan.prepare(sys,pc+1,1)&&!plan.prepare(sys,0x005f7000,1)&&
+        !plan.prepare(sys,pc,0)&&!plan.prepare(sys,pc,65),"invalid plan ranges");
+    for(auto [offset,len]:std::array<std::pair<unsigned,unsigned>,5>{{{0,2},{4,3},{10,2},{14,2},{18,3}}})
+        require(plan.prepare(sys,pc+offset,len),"plan compile");
+    require(plan.size()==5&&plan.compilations()==5,"plan compilation count");
+    require(plan.prepare(sys,pc,2)&&plan.compilations()==5,"plan duplicate compiled");
+    const auto first=plan.run(sys,end,1);
+    require(first.stop==BlockPlan::Stop::Budget&&first.blocks==1&&sys.ctx.pc==pc+4,"plan budget");
+    auto result=plan.run(sys,end,32);
+    require(result.stop==BlockPlan::Stop::ReachedEnd&&result.blocks==6&&sys.ctx.r[0]==8,"plan control flow");
+    const auto expected=pack(sys.ctx);
+    init(sys);sys.ctx.r[0]=0;sys.ctx.r[1]=0;sys.ctx.pr=0;sys.ctx.t=0;sys.ctx.cycles=0;
+    devinterp::Options opts;opts.call_translated=false;opts.max_instructions=18;
+    devinterp::Stats stats;
+    auto stop=devinterp::run(sys.ctx,sys.memory,end,opts,&stats);
+    require((stop==devinterp::Stop::Returned||stop==devinterp::Stop::StepLimit)&&sys.ctx.pc==end,"plan oracle stop");
+    auto actual=pack(sys.ctx);
+    for(unsigned i=0;i<70;++i)require(actual.regs[i]==expected.regs[i],"plan oracle registers");
+    require(actual.cycles==expected.cycles,"plan oracle cycles");
+    sys.ctx.pc=pc+2;
+    require(plan.run(sys,end,2).stop==BlockPlan::Stop::Missing,"unknown entry accepted");
+    sys.ctx.pc=pc;sys.memory.write16(pc,0xe104);
+    const auto stale=plan.run(sys,end,32);
+    require(stale.stop==BlockPlan::Stop::Changed&&stale.blocks==0&&plan.size()==4,"stale plan executed");
+    require(plan.prepare(sys,pc,2)&&plan.compilations()==6,"plan recompile");
+    require(plan.run(sys,end,32).stop==BlockPlan::Stop::ReachedEnd&&sys.ctx.r[0]==9,"updated plan");
+    require(plan.compilations()==6,"dispatch compiled unexpectedly");
+    std::cout<<"PASS: live RAM block plan, branches/calls/returns, instruction signatures, budget and explicit recompile\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -359,6 +402,7 @@ int main(int argc,char** argv){
         test_reset_fpscr(api);
         test_control_actions(api);
         test_native_irq(api);
+        test_block_plan(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

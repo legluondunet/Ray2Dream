@@ -9,7 +9,7 @@ add_executable(sh4-oracle oracle.cpp)
 target_compile_features(sh4-oracle PRIVATE cxx_std_20)
 target_link_libraries(sh4-oracle PRIVATE dream::runtime dream::sh4dec)
 
-add_executable(runtime-bridge-test runtime_bridge.cpp bridge_runtime.cpp)
+add_executable(runtime-bridge-test runtime_bridge.cpp bridge_runtime.cpp block_plan.cpp)
 target_compile_features(runtime-bridge-test PRIVATE cxx_std_20)
 target_link_libraries(runtime-bridge-test PRIVATE dream::runtime dream::sh4dec ${CMAKE_DL_LIBS})
 
@@ -20,7 +20,7 @@ if(RAY2DREAM_BRIDGE_STATIC_LIBRARY)
   if(NOT EXISTS "${RAY2DREAM_BRIDGE_STATIC_LIBRARY}")
     message(FATAL_ERROR "Rust static archive not found")
   endif()
-  add_executable(runtime-bridge-static-test runtime_bridge.cpp bridge_runtime.cpp)
+  add_executable(runtime-bridge-static-test runtime_bridge.cpp bridge_runtime.cpp block_plan.cpp)
   target_compile_definitions(runtime-bridge-static-test PRIVATE RAY2DREAM_BRIDGE_STATIC=1)
   dream_target_defaults(runtime-bridge-static-test)
   # MSVC /DEFAULTLIB directives are linker options, not library filenames.
