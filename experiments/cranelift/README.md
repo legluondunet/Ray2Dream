@@ -207,3 +207,7 @@ Adds an internal, bounded native cache session using the same generator as the l
 ## Prototype 53: reproducible Rust dependency baseline
 
 Commits the exact Cargo.lock from successful workflow 48 (79 resolved packages; SHA-256 `2b29d86e26bea84384dc8bd20193a2707db9003f8ff84c91dcb3fded32ec9991`) and pins the tested Rust 1.100.1 toolchain in experimental CI. Cargo build, rustc, metadata and tree use `--locked`. The lock is also included in the existing compiler/cache identity. A changed dependency set now requires an explicit lock update instead of silently resolving new transitive versions. This improves reproducibility but does not guarantee byte-identical Windows or Linux builds: system libraries, C++ tools and runner images still vary.
+
+## Prototype 54: native guest writes to real PowerVR TA FIFO
+
+Adds an exact-argument built-in synthetic `--self-test-ta` fixture. It writes one 32-byte packet through the actual device mapping and must stop on the existing first-TA callback during the final store, before the next guest instruction. The launcher checks PC, unchanged sentinel register, zero memory faults and zero legacy interpreter activity; the native diagnostic marks interrupted-slice counters incomplete. CI runs it alongside the PVR ID fixture on both platforms. This validates the launcher-to-device stop path, not game rendering or actual game data. No external fixture or original game bytes are accepted by this test.

@@ -114,6 +114,8 @@ jobs:
           grep -F 'FULL_RUNTIME_SYNTHETIC=PASS' probe-report.txt
           grep -F 'legacy_interpreter_runs=0 legacy_interpreted_instructions=0' probe-report.txt
           grep -F 'persistent_native_cache=disabled' probe-report.txt
+          ./oracle-build/ray2dream-cranelift-boot --self-test-ta | tee -a probe-report.txt
+          grep -F 'FULL_RUNTIME_TA=PASS' probe-report.txt
           printf 'not a CHD' > "$isolated/invalid.chd"
           rc=0
           ./oracle-build/ray2dream-cranelift-boot --check-disc --disc "$isolated/invalid.chd" || rc=$?
@@ -158,6 +160,8 @@ jobs:
           & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-runtime | Tee-Object -FilePath probe-report.txt -Append
           if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'FULL_RUNTIME_SYNTHETIC=PASS' probe-report.txt)) { throw 'Synthetic full runtime failed' }
           if (!(Select-String -Quiet -SimpleMatch 'legacy_interpreter_runs=0 legacy_interpreted_instructions=0' probe-report.txt)) { throw 'Native diagnostic counters missing' }
+          & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-ta | Tee-Object -FilePath probe-report.txt -Append
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'FULL_RUNTIME_TA=PASS' probe-report.txt)) { throw 'Synthetic full runtime TA stop failed' }
           $invalid = Join-Path $isolated 'invalid.chd'
           Set-Content -LiteralPath $invalid -Value 'not a CHD'
           & ./static-build/Release/ray2dream-cranelift-boot.exe --check-disc --disc $invalid
