@@ -19,7 +19,7 @@ jobs:
           - os: windows-2022
             platform: windows
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +34,14 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-shaderc
+      - name: Locate Windows shader compiler
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -e
+          shader_compiler="$(command -v glslc)"
+          echo "RAY2DREAM_GLSLC=$(cygpath -m "$shader_compiler")" >> "$GITHUB_ENV"
       - name: Generate Linux interpreter reference
         if: runner.os == 'Linux'
         shell: bash
@@ -149,6 +157,80 @@ jobs:
           # The expected native exit code must not become the PowerShell step result.
           $global:LASTEXITCODE = 0
           'PASS: full headless Cranelift boot executable built without generated game code; invalid CHD rejected' | Tee-Object -FilePath probe-report.txt -Append
+      - name: Linux graphical frontend prerequisites (build runner only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev glslc mesa-vulkan-drivers \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxrender-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libdecor-0-dev \
+            libasound2-dev libpulse-dev libudev-dev libdrm-dev libgbm-dev libegl-dev
+          git clone --depth 1 --branch release-3.4.18 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl-source"
+          test "$(git -C "$RUNNER_TEMP/sdl-source" rev-parse HEAD)" = 829a65d769d935c4852f8159e964312c0957260a
+          cmake -S "$RUNNER_TEMP/sdl-source" -B "$RUNNER_TEMP/sdl-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF \
+            -DSDL_TEST_LIBRARY=OFF -DSDL_INSTALL=ON -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-install"
+          cmake --build "$RUNNER_TEMP/sdl-build" --parallel 3
+          cmake --install "$RUNNER_TEMP/sdl-build"
+      - name: Linux graphical frontend and software Vulkan probe
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S experiments/cranelift -B oracle-build \
+            -DRAY2DREAM_CRANELIFT_RENDERER=ON -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/sdl-install"
+          cmake --build oracle-build --target ray2dream-cranelift-boot Ray2DreamPixelSortProbe --parallel 3
+          ./oracle-build/ray2dream-cranelift-boot --help | tee frontend-help.txt
+          grep -F 'Vulkan/SDL3 frontend compiled in' frontend-help.txt
+          ldd ./oracle-build/ray2dream-cranelift-boot | tee frontend-dependencies.txt
+          if grep -Ei 'libSDL3|libray2dream_cranelift_bridge|not found' frontend-dependencies.txt; then exit 1; fi
+          echo 'PASS: static SDL3 and Rust graphical frontend linked (Linux)' | tee -a probe-report.txt
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          VK_ICD_FILENAMES="$icd" ./oracle-build/dream-recomp/render/Ray2DreamPixelSortProbe | tee frontend-vulkan.txt
+      - name: Windows graphical frontend prerequisites (MSVC build runner only)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $src = Join-Path $env:RUNNER_TEMP 'sdl-source'
+          $build = Join-Path $env:RUNNER_TEMP 'sdl-build'
+          $install = Join-Path $env:RUNNER_TEMP 'sdl-install'
+          git clone --depth 1 --branch release-3.4.18 https://github.com/libsdl-org/SDL.git $src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actual = git -C $src rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne '829a65d769d935c4852f8159e964312c0957260a') { throw 'SDL source revision mismatch' }
+          cmake -S $src -B $build -G 'Visual Studio 17 2022' -A x64 -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_INSTALL=ON "-DCMAKE_INSTALL_PREFIX=$install"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build --config Release --parallel 3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install $build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
+          if (!$vcpkgRoot) { throw 'Runner vcpkg installation not found' }
+          $vcpkg = Join-Path $vcpkgRoot 'vcpkg.exe'
+          & $vcpkg install vulkan-headers:x64-windows vulkan-loader:x64-windows --classic --binarysource=clear
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prefix = Join-Path $vcpkgRoot 'installed/x64-windows'
+          if (!(Test-Path (Join-Path $prefix 'lib/vulkan-1.lib'))) { throw 'MSVC Vulkan import library missing' }
+          "RAY2DREAM_VULKAN_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Windows graphical frontend (MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prefix = $env:RAY2DREAM_VULKAN_PREFIX
+          $sdl = Join-Path $env:RUNNER_TEMP 'sdl-install'
+          $glslc = $env:RAY2DREAM_GLSLC
+          if (!(Test-Path $glslc)) { throw 'Shader compiler missing' }
+          cmake -S experiments/cranelift -B static-build -DRAY2DREAM_CRANELIFT_RENDERER=ON "-DCMAKE_PREFIX_PATH=$sdl;$prefix" "-DVulkan_INCLUDE_DIR=$prefix/include" "-DVulkan_LIBRARY=$prefix/lib/vulkan-1.lib" "-DDREAM_GLSLC=$glslc"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build static-build --config Release --target ray2dream-cranelift-boot --parallel 3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$prefix/bin;$env:PATH"
+          & ./static-build/Release/ray2dream-cranelift-boot.exe --help | Tee-Object -FilePath frontend-help.txt
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Quiet -SimpleMatch 'Vulkan/SDL3 frontend compiled in' frontend-help.txt)) { throw 'Graphical frontend help check failed' }
+          'PASS: static SDL3 and Rust graphical frontend linked (Windows)' | Tee-Object -FilePath probe-report.txt -Append
       - name: Upload experiment results (no combined binary pending license review)
         uses: actions/upload-artifact@v4
         with:
@@ -160,5 +242,8 @@ jobs:
             dependency-licenses.txt
             rust-static-libs.txt
             static-dependencies.txt
+            frontend-help.txt
+            frontend-dependencies.txt
+            frontend-vulkan.txt
           retention-days: 3
           if-no-files-found: error
