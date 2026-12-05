@@ -7,6 +7,15 @@ import shutil
 import pathlib
 import sys
 
+# Exact upstream release notices, stored with their original attribution.
+# These supplement (not replace) the package's own bundled notices.
+UPSTREAM = {
+    ('cranelift-bitset', '0.116.1'): ('wasmtime-29.0.1-LICENSE.txt', '58282df898d79a787a726d829b166272dde155b9'),
+    ('cranelift-isle', '0.116.1'): ('wasmtime-29.0.1-LICENSE.txt', '58282df898d79a787a726d829b166272dde155b9'),
+    ('wasmtime-jit-icache-coherence', '29.0.1'): ('wasmtime-29.0.1-LICENSE.txt', '58282df898d79a787a726d829b166272dde155b9'),
+    ('r-efi', '5.3.0'): ('r-efi-5.3.0-AUTHORS.txt', '97b55bed1c2c91dcbf787674849f05337ff80b33'),
+}
+
 metadata = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
 packages = sorted(metadata['packages'], key=lambda p: (p['name'], p['version']))
 counts = collections.Counter(p.get('license') or 'REVIEW: no declared license' for p in packages)
@@ -63,5 +72,23 @@ if len(sys.argv) > 2:
             total_bytes += len(data)
             print(f'{package_dir.name}/{item.name}  sha256={hashlib.sha256(data).hexdigest()}')
         if not count:
-            print(f'REVIEW {p["name"]} {p["version"]}: no root notice collected')
+            upstream = UPSTREAM.get((p['name'], p['version']))
+            if upstream:
+                filename, revision = upstream
+                source = pathlib.Path(__file__).resolve().parent / 'upstream-notices' / filename
+                vcs = root / '.cargo_vcs_info.json'
+                actual = None
+                if vcs.is_file():
+                    actual = json.loads(vcs.read_text(encoding='utf-8')).get('git', {}).get('sha1')
+                if actual == revision and source.is_file():
+                    package_dir.mkdir(exist_ok=True)
+                    data = source.read_bytes()
+                    shutil.copyfile(source, package_dir / filename)
+                    total_bytes += len(data)
+                    count += 1
+                    print(f'{package_dir.name}/{filename}  sha256={hashlib.sha256(data).hexdigest()} upstream={revision}')
+                else:
+                    print(f'REVIEW {p["name"]}: upstream revision differs or unavailable; actual={actual} expected={revision}')
+            if not count:
+                print(f'REVIEW {p["name"]} {p["version"]}: no root notice collected')
     print(f'Collected {total_bytes} bytes. Missing or embedded notices require manual review.')

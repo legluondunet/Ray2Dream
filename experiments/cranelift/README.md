@@ -215,3 +215,7 @@ Adds an exact-argument built-in synthetic `--self-test-ta` fixture. It writes on
 ## Prototype 55: interactive lifetime and explicit diagnostic budgets
 
 The graphical native session no longer has the unconditional 256-slice cutoff. Headless runs default to 256 slices, optionally overridden by `--native-slices N` (1..1,000,000), and report exit code 3 when this diagnostic limit is reached instead of masquerading as a successful game return. The existing frame/guest-time stops still apply. The actual failure reason and hexadecimal PC are retained in the report. The standalone boot probe also enforces native-only execution. A fixed synthetic self-loop checks two complete 4096-block slices, one code generation and no legacy interpreter activity; CI rejects an invalid slice limit. Interactive play with an original CHD has not yet been validated.
+
+## Prototype 56: upstream notice provenance
+
+Adds unmodified upstream release notices for four packages without root license files in the Cargo archive, and checks their exact source revision against Cargo VCS metadata before attaching them to reports. A revision mismatch remains explicitly unresolved. r-efi's AUTHORS declaration still needs the applicable full license text and the final linked dependency review. No combined binary is released.
