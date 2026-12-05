@@ -7,23 +7,23 @@ use hmac::{Hmac,Mac};
 use memmap2::{Mmap,MmapMut};
 use std::io::{Cursor,Read as IoRead,Write as IoWrite};
 use std::collections::BTreeSet;
-const MAX_FILE:usize=4*1024*1024;
-const MAX_CODE:usize=16384;
+pub(super) const MAX_FILE:usize=4*1024*1024;
+pub(super) const MAX_CODE:usize=16384;
 const HEADER:&str=concat!("RAY2DREAM-AOT-TEST-16|",env!("CARGO_PKG_VERSION"),"|");
 fn tag()->String{format!("{HEADER}{}|{}|cranelift-0.116.1|abi-4ptr-state71-action\n",std::env::consts::OS,std::env::consts::ARCH)}
 const AUTH_MAGIC:&[u8]=b"RAY2DREAM-AUTH-TEST-1\0";
-const AUTH_OVERHEAD:usize=AUTH_MAGIC.len()+32+32;
-type AuthKey=[u8;32];
-type Identity=[u8;32];
+pub(super) const AUTH_OVERHEAD:usize=AUTH_MAGIC.len()+32+32;
+pub(super) type AuthKey=[u8;32];
+pub(super) type Identity=[u8;32];
 // Include the exact generated-code configuration and current CPU feature flags.
 // The Display representation is diagnostic, but a strict mismatch is safe.
-fn cache_identity()->Result<Identity,Box<dyn std::error::Error>>{
+pub(super) fn cache_identity()->Result<Identity,Box<dyn std::error::Error>>{
     let isa=make_isa()?;
     let description=format!("{}|{}|{}|{}",
         tag(),env!("RAY2DREAM_GENERATOR_ID"),isa.triple(),isa.as_ref());
     Ok(Sha256::digest(description.as_bytes()).into())
 }
-fn seal(data:&[u8],key:&AuthKey,identity:&Identity)->Result<Vec<u8>,Box<dyn std::error::Error>>{
+pub(super) fn seal(data:&[u8],key:&AuthKey,identity:&Identity)->Result<Vec<u8>,Box<dyn std::error::Error>>{
     if data.len()>MAX_FILE{return Err("cache payload too large".into());}
     let mut blob=Vec::with_capacity(AUTH_OVERHEAD+data.len());
     blob.extend_from_slice(AUTH_MAGIC);blob.extend_from_slice(identity);blob.extend_from_slice(data);
@@ -31,7 +31,7 @@ fn seal(data:&[u8],key:&AuthKey,identity:&Identity)->Result<Vec<u8>,Box<dyn std:
     mac.update(&blob);blob.extend_from_slice(&mac.finalize().into_bytes());
     Ok(blob)
 }
-fn authenticate<'a>(blob:&'a [u8],key:&AuthKey,identity:&Identity)->Result<&'a [u8],Box<dyn std::error::Error>>{
+pub(super) fn authenticate<'a>(blob:&'a [u8],key:&AuthKey,identity:&Identity)->Result<&'a [u8],Box<dyn std::error::Error>>{
     if blob.len()<AUTH_OVERHEAD||blob.len()>MAX_FILE+AUTH_OVERHEAD{
         return Err("invalid authenticated cache length".into());
     }
@@ -203,17 +203,23 @@ pub(super) fn reload(oracle:&str,programs:&str,path:&str)->Result<(),Box<dyn std
 thread_local!{
     static BRIDGE_ISA:std::cell::RefCell<Option<OwnedTargetIsa>>=std::cell::RefCell::new(None);
 }
-pub(super) fn compile_bridge(words:&[u16])->Result<Mmap,Box<dyn std::error::Error>>{
-    let code=BRIDGE_ISA.with(|slot|->Result<Vec<u8>,Box<dyn std::error::Error>>{
+pub(super) fn compile_bridge_bytes(words:&[u16])->Result<Vec<u8>,Box<dyn std::error::Error>>{
+    BRIDGE_ISA.with(|slot|->Result<Vec<u8>,Box<dyn std::error::Error>>{
         let mut isa=slot.try_borrow_mut()?;
         if isa.is_none(){*isa=Some(make_isa()?);}
         compile_bytes(isa.as_ref().unwrap().as_ref(),words)
-    })?;
+    })
+}
+pub(super) fn map_checked_code(code:&[u8])->Result<Mmap,Box<dyn std::error::Error>>{
+    if code.is_empty()||code.len()>MAX_CODE{return Err("invalid native code size".into());}
     let mut mem=MmapMut::map_anon(code.len())?;
-    mem.copy_from_slice(&code);
+    mem.copy_from_slice(code);
     let mem=mem.make_exec()?;
     flush_code(&mem)?;
     Ok(mem)
+}
+pub(super) fn compile_bridge(words:&[u16])->Result<Mmap,Box<dyn std::error::Error>>{
+    map_checked_code(&compile_bridge_bytes(words)?)
 }
 pub(super) fn test_direct_bridge()->Result<(),Box<dyn std::error::Error>>{
     let wanted=BTreeSet::from([vec![0xe001,0x7002,0x0009],vec![0xa000,0x0009],vec![0xf120]]);
