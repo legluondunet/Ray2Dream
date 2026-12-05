@@ -3,6 +3,7 @@
 use super::*;
 use cranelift_codegen::{Context,settings::{self,Configurable},ir::Signature,isa::{OwnedTargetIsa,TargetIsa}};
 use sha2::{Digest,Sha256};
+use hmac::{Hmac,Mac};
 use memmap2::{Mmap,MmapMut};
 use std::io::{Cursor,Read as IoRead,Write as IoWrite};
 use std::collections::BTreeSet;
@@ -10,6 +11,37 @@ const MAX_FILE:usize=4*1024*1024;
 const MAX_CODE:usize=16384;
 const HEADER:&str=concat!("RAY2DREAM-AOT-TEST-16|",env!("CARGO_PKG_VERSION"),"|");
 fn tag()->String{format!("{HEADER}{}|{}|cranelift-0.116.1|abi-4ptr-state71-action\n",std::env::consts::OS,std::env::consts::ARCH)}
+const AUTH_MAGIC:&[u8]=b"RAY2DREAM-AUTH-TEST-1\0";
+const AUTH_OVERHEAD:usize=AUTH_MAGIC.len()+32+32;
+type AuthKey=[u8;32];
+type Identity=[u8;32];
+// Include the exact generated-code configuration and current CPU feature flags.
+// The Display representation is diagnostic, but a strict mismatch is safe.
+fn cache_identity()->Result<Identity,Box<dyn std::error::Error>>{
+    let isa=make_isa()?;
+    let description=format!("{}|{}|{}|{}",
+        tag(),env!("RAY2DREAM_GENERATOR_ID"),isa.triple(),isa.as_ref());
+    Ok(Sha256::digest(description.as_bytes()).into())
+}
+fn seal(data:&[u8],key:&AuthKey,identity:&Identity)->Result<Vec<u8>,Box<dyn std::error::Error>>{
+    if data.len()>MAX_FILE{return Err("cache payload too large".into());}
+    let mut blob=Vec::with_capacity(AUTH_OVERHEAD+data.len());
+    blob.extend_from_slice(AUTH_MAGIC);blob.extend_from_slice(identity);blob.extend_from_slice(data);
+    let mut mac=Hmac::<Sha256>::new_from_slice(key)?;
+    mac.update(&blob);blob.extend_from_slice(&mac.finalize().into_bytes());
+    Ok(blob)
+}
+fn authenticate<'a>(blob:&'a [u8],key:&AuthKey,identity:&Identity)->Result<&'a [u8],Box<dyn std::error::Error>>{
+    if blob.len()<AUTH_OVERHEAD||blob.len()>MAX_FILE+AUTH_OVERHEAD{
+        return Err("invalid authenticated cache length".into());
+    }
+    let (signed,tag)=blob.split_at(blob.len()-32);
+    let mut mac=Hmac::<Sha256>::new_from_slice(key)?;
+    mac.update(signed);mac.verify_slice(tag).map_err(|_|"cache authentication failed")?;
+    let payload=signed.strip_prefix(AUTH_MAGIC).ok_or("cache format mismatch")?;
+    let payload=payload.strip_prefix(identity).ok_or("cache generator/host identity mismatch")?;
+    Ok(payload)
+}
 fn keys(cases:&[Case])->BTreeSet<Vec<u16>>{cases.iter().map(|c|c.words.clone()).collect()}
 fn read_u32(c:&mut Cursor<&[u8]>)->Result<u32,Box<dyn std::error::Error>>{
     let mut b=[0;4];c.read_exact(&mut b)?;Ok(u32::from_le_bytes(b))
@@ -89,40 +121,60 @@ pub(super) fn validate(oracle:&str,programs:&str)->Result<(),Box<dyn std::error:
     dispatch::extend_keys(&programs_parsed,&mut wanted);
     let start=Instant::now();
     let bytes=generate(&wanted)?;
-    let digest=hash(&bytes);
+    let identity=cache_identity()?;
+    let mut key=[0u8;32];
+    getrandom::fill(&mut key).map_err(|e|format!("OS random key: {e}"))?;
+    let envelope=seal(&bytes,&key,&identity)?;
     println!("AOT: compiled {} blocks, {} bytes, zero relocations, {:.3} ms",wanted.len(),bytes.len(),start.elapsed().as_secs_f64()*1000.);
-    // Fresh private temporary directory; digest is transmitted by the trusted parent process.
-    // No persistent untrusted cache or user-supplied executable code is used in this experiment.
+    // Fresh private temporary directory; the ephemeral key is sent only to our
+    // test child over stdin. This is not a production persistent secret store.
     let dir=tempfile::tempdir()?;
     let path=dir.path().join("native-cache.bin");
     {
         let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-        f.write_all(&bytes)?;f.sync_all()?;
+        f.write_all(&envelope)?;f.sync_all()?;
     }
-    let mut damaged=bytes.clone();let last=damaged.len()-1;damaged[last]^=1;
-    if decode_cache(&damaged,&digest,&wanted).is_ok(){return Err("corrupt cache accepted".into());}
-    let mut wrong_host=bytes.clone();wrong_host[0]^=1;
-    if decode_cache(&wrong_host,&hash(&wrong_host),&wanted).is_ok(){return Err("wrong header accepted".into());}
-    let mut truncated=bytes.clone();truncated.pop();
-    if decode_cache(&truncated,&hash(&truncated),&wanted).is_ok(){return Err("truncated cache accepted".into());}
-    let mut trailing=bytes.clone();trailing.push(0);
-    if decode_cache(&trailing,&hash(&trailing),&wanted).is_ok(){return Err("trailing cache accepted".into());}
-    println!("PASS: 4 invalid caches rejected before executable mapping");
-    let status=std::process::Command::new(std::env::current_exe()?).arg("--aot-reload").arg(oracle).arg(programs).arg(&path).arg(&digest).status()?;
+    let mut damaged=envelope.clone();let pos=AUTH_MAGIC.len()+32;damaged[pos]^=1;
+    let mut wrong_key=key;wrong_key[0]^=1;
+    let mut wrong_identity=identity;wrong_identity[0]^=1;
+    let foreign=seal(&bytes,&key,&wrong_identity)?;
+    let mut truncated=envelope.clone();truncated.pop();
+    let mut trailing=envelope.clone();trailing.push(0);
+    for (blob,k,id) in [(&damaged,&key,&identity),(&envelope,&wrong_key,&identity),
+        (&foreign,&key,&identity),(&truncated,&key,&identity),(&trailing,&key,&identity)]{
+        if authenticate(blob,k,id).is_ok(){return Err("invalid authenticated cache accepted".into());}
+    }
+    // Even authentically produced bytes must pass the independent structural checks.
+    let mut malformed=bytes.clone();malformed.push(0);
+    let signed_malformed=seal(&malformed,&key,&identity)?;
+    let payload=authenticate(&signed_malformed,&key,&identity)?;
+    if decode_cache(payload,&hash(payload),&wanted).is_ok(){return Err("malformed signed cache accepted".into());}
+    let valid=authenticate(&envelope,&key,&identity)?;
+    if valid!=bytes.as_slice(){return Err("authenticated payload mismatch".into());}
+    println!("PASS: 6 invalid authenticated caches rejected before executable mapping");
+    let mut child=std::process::Command::new(std::env::current_exe()?)
+        .arg("--aot-reload").arg(oracle).arg(programs).arg(&path)
+        .stdin(std::process::Stdio::piped()).spawn()?;
+    child.stdin.take().ok_or("missing child stdin")?.write_all(&key)?;
+    let status=child.wait()?;
     if !status.success(){return Err(format!("fresh AOT process failed: {status}").into());}
     Ok(())
 }
-pub(super) fn reload(oracle:&str,programs:&str,path:&str,digest:&str)->Result<(),Box<dyn std::error::Error>>{
-    // Only the CI test parent may supply trusted generated bytes/digest. SHA-256 is integrity,
-    // not authentication; never treat an attacker-controlled file + digest as trustworthy.
+pub(super) fn reload(oracle:&str,programs:&str,path:&str)->Result<(),Box<dyn std::error::Error>>{
+    // Test only: the parent generates a fresh key and supplies it directly.
+    // A caller controlling both the child and its key is outside this trust model.
+    let mut key=[0u8;32];let mut stdin=std::io::stdin().lock();
+    stdin.read_exact(&mut key)?;
+    let mut extra=[0u8;1];if stdin.read(&mut extra)?!=0{return Err("invalid key input".into());}
     let cases=parse(oracle)?;
     let start=Instant::now();
     let mut bytes=Vec::new();
-    std::fs::File::open(path)?.take(MAX_FILE as u64+1).read_to_end(&mut bytes)?;
+    std::fs::File::open(path)?.take((MAX_FILE+AUTH_OVERHEAD+1) as u64).read_to_end(&mut bytes)?;
+    let payload=authenticate(&bytes,&key,&cache_identity()?)?;
     let programs=dispatch::prepare(programs)?;
     let mut wanted=keys(&cases);
     dispatch::extend_keys(&programs,&mut wanted);
-    let blocks=decode_cache(&bytes,digest,&wanted)?;
+    let blocks=decode_cache(payload,&hash(payload),&wanted)?;
     let mut mapped=BTreeMap::new();
     for (words,code) in blocks{
         let mut mem=MmapMut::map_anon(code.len())?;

@@ -1111,8 +1111,8 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
     if args.get(1).map(String::as_str)==Some("--aot-validate") && args.len()==4{
         return aot::validate(&args[2],&args[3]);
     }
-    if args.get(1).map(String::as_str)==Some("--aot-reload") && args.len()==6{
-        return aot::reload(&args[2],&args[3],&args[4],&args[5]);
+    if args.get(1).map(String::as_str)==Some("--aot-reload") && args.len()==5{
+        return aot::reload(&args[2],&args[3],&args[4]);
     }
     let arg=args.get(1).cloned();
     if arg.as_deref()==Some("--help") {
