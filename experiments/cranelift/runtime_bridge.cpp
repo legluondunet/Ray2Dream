@@ -11,6 +11,8 @@
 #include "dream/runtime/devinterp/interpreter.h"
 #include "dream/runtime/sh4/ctx.h"
 #include "dream/runtime/system.h"
+#include "dream/runtime/sh4/ops.h"
+#include "dream/runtime/fenv.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -33,6 +35,7 @@ struct Frame {
 static_assert(std::is_standard_layout_v<Frame> && offsetof(Frame,state)==0);
 using Read=uint32_t(*)(NativeState*,uint32_t,uint32_t);
 using Write=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
+using Service=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
 struct Api {
 #ifdef _WIN32
     HMODULE handle;
@@ -42,7 +45,7 @@ struct Api {
     uint32_t(*abi)();
     size_t(*size)();
     void*(*compile)(const uint16_t*,size_t);
-    int(*execute)(const void*,NativeState*,Read,Write);
+    int(*execute)(const void*,NativeState*,Read,Write,Service);
     void(*free_code)(void*);
     template<class T> T symbol(const char* name){
 #ifdef _WIN32
@@ -65,7 +68,7 @@ struct Api {
         compile=symbol<decltype(compile)>("ray2dream_bridge_compile");
         execute=symbol<decltype(execute)>("ray2dream_bridge_execute");
         free_code=symbol<decltype(free_code)>("ray2dream_bridge_free");
-        if(abi()!=2||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
+        if(abi()!=3||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
     }
     ~Api(){
 #ifdef _WIN32
@@ -75,6 +78,21 @@ struct Api {
 #endif
     }
 };
+static void cpu_service(NativeState* s,uint32_t op,uint32_t n,uint32_t m) noexcept{
+    if(n>=16||m>=16){s->fault=5;return;}
+    try{
+        if(op==0){
+            auto a=std::bit_cast<float>(s->regs[19]);
+            auto b=std::bit_cast<float>(s->regs[19+m]);
+            auto c=std::bit_cast<float>(s->regs[19+n]);
+            s->regs[19+n]=std::bit_cast<uint32_t>(sh4::fmac(a,b,c));
+        }else if(op==1&&n%2==0){
+            const auto& e=sh4::detail::fsca_table()[s->regs[35]&0xffffu];
+            s->regs[19+n]=std::bit_cast<uint32_t>(e.s);
+            s->regs[19+n+1]=std::bit_cast<uint32_t>(e.c);
+        }else s->fault=5;
+    }catch(...){s->fault=5;}
+}
 static NativeState pack(const sh4::Ctx& c);
 static void unpack(const NativeState& s,sh4::Ctx& c){
     for(unsigned i=0;i<16;++i){
@@ -176,7 +194,7 @@ static void test_store_queue(Api& api){
             devinterp::Options opts;opts.call_translated=false;opts.max_instructions=2;
             devinterp::Stats stats;
             require(devinterp::run(ctx,ref,pc+0x100,opts,&stats)==devinterp::Stop::StepLimit,"PREF reference");
-            require(api.execute(code,&f.state,read_bus,write_bus)==0,"PREF native");
+            require(api.execute(code,&f.state,read_bus,write_bus,cpu_service)==0,"PREF native");
             auto expected=pack(ctx);
             for(unsigned i=0;i<71;++i)require(f.state.regs[i]==expected.regs[i],"PREF state");
             require(f.state.cycles==expected.cycles,"PREF cycles");
@@ -192,7 +210,7 @@ static void test_store_queue(Api& api){
 // CPU state is committed only on successful block completion.
 static int execute_live(Api& api,const void* code,System& sys){
     Frame f{pack(sys.ctx),&sys.memory,&sys.ctx};
-    int status=api.execute(code,&f.state,read_bus,write_bus);
+    int status=api.execute(code,&f.state,read_bus,write_bus,cpu_service);
     if(status==0)unpack(f.state,sys.ctx);
     return status;
 }
@@ -290,6 +308,35 @@ static void test_irq_boundary(Api& api){
     std::cout<<"PASS: 16 native block boundary IRQ deliveries and resumes (reference handler)\n";
 }
 
+static void test_fpu_services(Api& api){
+    // System fixtures set Katana's FP environment; restore nearest for this test.
+    dream::fenv::reset_host();
+    constexpr uint32_t pc=0x8c010000;
+    mem::DcMemory ref,bus;
+    std::array<void*,8> codes{};
+    for(unsigned n=0;n<16;n+=2){
+        const uint16_t word=uint16_t(0xf0fd|(n<<8));
+        codes[n/2]=api.compile(&word,1);require(codes[n/2],"FSCA compile");
+    }
+    for(unsigned angle=0;angle<65536;++angle){
+        const unsigned n=2*(angle%8);
+        const uint16_t word=uint16_t(0xf0fd|(n<<8));
+        sh4::Ctx ctx{};ctx.pc=pc;ctx.fpul=0xabcd0000u|angle;
+        ctx.fpscr=(angle&8?sh4::FPSCR_FR:0)|(angle&16?sh4::FPSCR_SZ:0);
+        ctx.next_event=std::numeric_limits<uint64_t>::max();
+        ref.write16(pc,word);Frame f{pack(ctx),&bus};
+        devinterp::Options opts;opts.call_translated=false;opts.max_instructions=1;
+        devinterp::Stats stats;
+        require(devinterp::run(ctx,ref,pc+0x100,opts,&stats)==devinterp::Stop::StepLimit,"FSCA reference");
+        require(api.execute(codes[n/2],&f.state,read_bus,write_bus,cpu_service)==0,"FSCA native");
+        auto expected=pack(ctx);
+        for(unsigned i=0;i<71;++i)require(f.state.regs[i]==expected.regs[i],"FSCA bit pattern");
+        require(f.state.cycles==expected.cycles,"FSCA cycles");
+    }
+    for(void* code:codes)api.free_code(code);
+    std::cout<<"PASS: 65536 FSCA angles match reference table, all eight register pairs\n";
+}
+
 int main(int argc,char** argv){
     try{
         require(argc==2,"usage: runtime-bridge-test <shared-library>");
@@ -315,7 +362,7 @@ int main(int argc,char** argv){
             devinterp::Stats stats;
             const auto stop=devinterp::run(c,oracle,pc+0x100,opts,&stats);
             require(stop==devinterp::Stop::StepLimit&&stats.instructions==words.size(),"reference stop");
-            require(api.execute(code,&f.state,read_bus,write_bus)==0,"native bus fault");
+            require(api.execute(code,&f.state,read_bus,write_bus,cpu_service)==0,"native bus fault");
             const auto expected=pack(c);
             for(unsigned i=0;i<71;++i)require(f.state.regs[i]==expected.regs[i],"register mismatch");
             require(f.state.cycles==expected.cycles,"cycle mismatch");
@@ -331,7 +378,7 @@ int main(int argc,char** argv){
         code=api.compile(bad.data(),bad.size());require(code,"fault probe compile");
         Frame f{};f.bus=&bus;f.state.regs[1]=mmio;f.state.regs[4]=42;
         bus.on_device_access=[](){throw std::runtime_error("test callback failure");};
-        require(api.execute(code,&f.state,read_bus,write_bus)==1,"callback fault not contained");
+        require(api.execute(code,&f.state,read_bus,write_bus,cpu_service)==1,"callback fault not contained");
         require(f.state.regs[4]==42&&f.state.cycles==1,"execution continued after fault");
         bus.on_device_access={};
         api.free_code(code);
@@ -342,6 +389,7 @@ int main(int argc,char** argv){
         test_store_queue(api);
         test_clock(api);
         test_irq_boundary(api);
+        test_fpu_services(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }

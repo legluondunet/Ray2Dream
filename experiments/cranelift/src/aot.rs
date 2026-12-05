@@ -8,8 +8,8 @@ use std::io::{Cursor,Read as IoRead,Write as IoWrite};
 use std::collections::BTreeSet;
 const MAX_FILE:usize=4*1024*1024;
 const MAX_CODE:usize=16384;
-const HEADER:&str=concat!("RAY2DREAM-AOT-TEST-13|",env!("CARGO_PKG_VERSION"),"|");
-fn tag()->String{format!("{HEADER}{}|{}|cranelift-0.116.1|abi-3ptr-state71\n",std::env::consts::OS,std::env::consts::ARCH)}
+const HEADER:&str=concat!("RAY2DREAM-AOT-TEST-14|",env!("CARGO_PKG_VERSION"),"|");
+fn tag()->String{format!("{HEADER}{}|{}|cranelift-0.116.1|abi-4ptr-state71\n",std::env::consts::OS,std::env::consts::ARCH)}
 fn keys(cases:&[Case])->BTreeSet<Vec<u16>>{cases.iter().map(|c|c.words.clone()).collect()}
 fn read_u32(c:&mut Cursor<&[u8]>)->Result<u32,Box<dyn std::error::Error>>{
     let mut b=[0;4];c.read_exact(&mut b)?;Ok(u32::from_le_bytes(b))
@@ -129,7 +129,7 @@ pub(super) fn reload(oracle:&str,programs:&str,path:&str,digest:&str)->Result<()
         let mem=&mapped[&c.words];
         let f:Native=unsafe{std::mem::transmute(mem.as_ptr())};
         let mut m=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in};
-        unsafe{f(&mut m,ram_read,ram_write);}
+        unsafe{f(&mut m,ram_read,ram_write,ram_service);}
         if m.regs!=c.expected||m.ram!=c.ram_out||m.cycles!=c.cycles_out||m.fault!=0{
             return Err(format!("AOT cached case {i} mismatch").into());
         }

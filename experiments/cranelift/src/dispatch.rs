@@ -85,7 +85,7 @@ fn execute(m:&mut Machine,blocks:&Blocks,mapped:&BTreeMap<Vec<u16>,Mmap>,end:u32
         let words=blocks.get(&m.regs[PC]).ok_or("unmapped guest PC")?;
         let code=mapped.get(words).ok_or("missing AOT block")?;
         let f:Native=unsafe{std::mem::transmute(code.as_ptr())};
-        unsafe{f(m,ram_read,ram_write);}
+        unsafe{f(m,ram_read,ram_write,ram_service);}
     }
     unreachable!()
 }

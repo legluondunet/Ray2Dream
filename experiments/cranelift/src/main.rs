@@ -30,7 +30,8 @@ type Ram=[u8;RAM_SIZE];
 struct Machine { regs:State, ram:Ram, fault:u32, cycles:u64 }
 type Read=unsafe extern "C" fn(*mut Machine,u32,u32)->u32;
 type Write=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
-type Native=unsafe extern "C" fn(*mut Machine,Read,Write);
+type Service=unsafe extern "C" fn(*mut Machine,u32,u32,u32);
+type Native=unsafe extern "C" fn(*mut Machine,Read,Write,Service);
 mod aot;
 mod dispatch;
 mod fpu;
@@ -53,6 +54,18 @@ unsafe extern "C" fn ram_write(p:*mut Machine,addr:u32,width:u32,val:u32){
     let Some(o)=ram_offset(addr,width) else{m.fault=1;return;};
     m.ram[o..o+width as usize].copy_from_slice(&val.to_le_bytes()[..width as usize]);
 }
+// Pure arithmetic service used by synthetic tests. FSCA requires the runtime table.
+unsafe extern "C" fn ram_service(p:*mut Machine,op:u32,n:u32,m:u32){
+    let s=unsafe{&mut *p};
+    if n>=16||m>=16{ s.fault=5;return; }
+    if op==0{
+        let n=n as usize;let m=m as usize;
+        let a=f32::from_bits(s.regs[fpu::FR]);
+        let b=f32::from_bits(s.regs[fpu::FR+m]);
+        let c=f32::from_bits(s.regs[fpu::FR+n]);
+        s.regs[fpu::FR+n]=a.mul_add(b,c).to_bits();
+    }else{s.fault=5;}
+}
 fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block){
     let f=b.ins().load(types::I32,MemFlags::new(),p,std::mem::offset_of!(Machine,fault) as i32);
     let next=b.create_block();
@@ -61,11 +74,13 @@ fn check_fault(b:&mut FunctionBuilder,p:Value,exit:cranelift_codegen::ir::Block)
 }
 
 #[derive(Clone,Copy,Debug)]
-enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool), FpMem(bool,u8), SrWrite(bool), SrPush, Tas, Pref, CacheHint, Movca }
+enum Op { MovI, AddI, Mov, Add, Sub, And, Or, Xor, Not, Neg, Eq, Hs, Ge, Hi, Gt, Tst, Dt, MovT, ClrT, SetT, Nop, Shll, Shlr, Shar, Load(u32,bool), Store(u32,bool), StsPr, LdsPr, Fpu(fpu::Op), SwapB, SwapW, Xtrct, Ext(u32,bool), EqI, Pz, Pl, AndI, OrI, XorI, TstI, Shift(u8,bool), Rot(bool,bool), AddrMem(u32,bool,AddressMode), StcGbr, LdcGbr, PcLoad(u32), Mova, ByteLogic(u8), Special(usize,bool,bool), Carry(u8), Overflow(bool), VariableShift(bool), CmpStr, Mul(u8), ClrMac, DivInit(bool), DivStep, SetS(bool), StcSr, Mac(u32), FpMode(bool), FpWrite(bool), FpMem(bool,u8), SrWrite(bool), SrPush, Tas, Pref, CacheHint, Movca, FpService(u32) }
 #[derive(Clone,Copy,Debug)]
 enum AddressMode{IndexedR0,Disp4Long,Disp4R0,Gbr}
 fn decode(w: u16) -> Result<Op,String> {
     use Op::*;
+    if w&0xf00f==0xf00e{return Ok(FpService(0));}
+    if w&0xf1ff==0xf0fd{return Ok(FpService(1));}
     if w==0xf3fd{return Ok(FpMode(false));}
     if w==0xfbfd{return Ok(FpMode(true));}
     match w&0xf00f {
@@ -288,7 +303,7 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
         }
     }
     // Pass host callbacks at execution time; never embed their addresses in cached code.
-    for _ in 0..3{ctx.func.signature.params.push(AbiParam::new(ptr));}
+    for _ in 0..4{ctx.func.signature.params.push(AbiParam::new(ptr));}
     let mut read_sig=cranelift_codegen::ir::Signature::new(ctx.func.signature.call_conv);
     read_sig.params.extend([AbiParam::new(ptr),AbiParam::new(types::I32),AbiParam::new(types::I32)]);
     read_sig.returns.push(AbiParam::new(types::I32));
@@ -305,6 +320,7 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
     let p = b.block_params(entry)[0];
     let read_ptr=b.block_params(entry)[1];
     let write_ptr=b.block_params(entry)[2];
+    let service_ptr=b.block_params(entry)[3];
     let rd=b.import_signature(read_sig);
     let wr=b.import_signature(write_sig);
     let start_pc=get(&mut b,p,PC);
@@ -372,6 +388,24 @@ fn lower(ctx:&mut cranelift_codegen::Context, words:&[u16], ptr:cranelift_codege
                 }
                 b.switch_to_block(done);b.seal_block(done);
                 continue;
+            }
+            FpService(kind)=>{
+                let fpscr=get(&mut b,p,fpu::FPSCR);
+                fpu::guard_mode(&mut b,p,fpscr,fault_exit);
+                let pr=b.ins().band_imm(fpscr,1<<19);
+                let supported=b.ins().icmp_imm(IntCC::Equal,pr,0);
+                let yes=b.create_block();let no=b.create_block();
+                b.ins().brif(supported,yes,&[],no,&[]);
+                b.switch_to_block(no);b.seal_block(no);
+                let fault=b.ins().iconst(types::I32,2);
+                b.ins().store(MemFlags::new(),fault,p,std::mem::offset_of!(Machine,fault) as i32);
+                b.ins().jump(fault_exit,&[]);
+                b.switch_to_block(yes);b.seal_block(yes);
+                let op=b.ins().iconst(types::I32,kind as i64);
+                let dst=b.ins().iconst(types::I32,n as i64);
+                let src=b.ins().iconst(types::I32,m as i64);
+                b.ins().call_indirect(wr,service_ptr,&[p,op,dst,src]);
+                check_fault(&mut b,p,fault_exit);continue;
             }
             Fpu(op)=>{fpu::emit(&mut b,p,n,m,op,fault_exit);continue;}
             FpMode(bank)=>{
@@ -944,7 +978,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
     for (i,c) in cases.iter().enumerate() {
         let mut state=Machine{regs:c.input,ram:c.ram_in,fault:0,cycles:c.cycles_in};
         let f:Native=unsafe { std::mem::transmute(module.get_finalized_function(ids[&c.words])) };
-        unsafe{f(&mut state,ram_read,ram_write);}
+        unsafe{f(&mut state,ram_read,ram_write,ram_service);}
         if state.regs!=c.expected || state.ram!=c.ram_out || state.cycles!=c.cycles_out || state.fault!=0{
             return Err(format!("case {i} words {:04x?}: got {:08x?}, expected {:08x?}, RAM match={}, cycles={}/{}, fault={}",c.words,state.regs,c.expected,state.ram==c.ram_out,state.cycles,c.cycles_out,state.fault).into());
         }
@@ -956,7 +990,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
             let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
             s.regs[reg]=addr;
             let before=s.regs;
-            unsafe{f(&mut s,ram_read,ram_write);}
+            unsafe{f(&mut s,ram_read,ram_write,ram_service);}
             if s.fault!=1 || s.regs!=before || s.ram!=[0xa5;RAM_SIZE] || s.cycles!=1{
                 return Err("invalid guest memory access did not stop block safely".into());
             }
@@ -968,7 +1002,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
         let mut s=Machine{regs:[0;STATE_WORDS],ram:[0;RAM_SIZE],fault:0,cycles:0};
         s.regs[fpu::FPSCR]=mode;s.regs[fpu::FR+1]=1.0f32.to_bits();s.regs[fpu::FR+2]=2.0f32.to_bits();
         let before=s.regs;
-        unsafe{f(&mut s,ram_read,ram_write);}
+        unsafe{f(&mut s,ram_read,ram_write,ram_service);}
         if s.fault!=2||s.regs!=before||s.cycles!=1{return Err("unsupported FPU mode did not stop safely".into());}
     }
     println!("PASS: 8 unsupported FPSCR modes or odd-register double operations stopped safely");
@@ -977,7 +1011,7 @@ fn run(cases: &[Case]) -> Result<(),Box<dyn std::error::Error>> {
         let mut s=Machine{regs:[0;STATE_WORDS],ram:[0xa5;RAM_SIZE],fault:0,cycles:0};
         s.regs[1]=addr;
         let before=s.regs;
-        unsafe{f(&mut s,ram_read,ram_write);}
+        unsafe{f(&mut s,ram_read,ram_write,ram_service);}
         if s.fault!=3||s.regs!=before||s.ram!=[0xa5;RAM_SIZE]||s.cycles!=1{
             return Err("unimplemented store-queue PREF did not stop safely".into());
         }
@@ -1031,8 +1065,8 @@ fn coverage(path:&str)->Result<(),Box<dyn std::error::Error>>{
     let partial=forms.values().filter(|(total,yes)|*yes>0&&yes<total).count();
     println!("COVERAGE: {complete}/{} forms, {partial} partial, {accepted}/{valid} valid SH-4 encodings, {sh4a} SH-4A-only encodings excluded",forms.len());
     println!("PASS: all 65536 words classified, no invalid/SH-4A-only encoding accepted");
-    if (complete,partial,accepted,valid,forms.len())!=(203,0,58478,59001,209){
-        return Err("unexpected prototype 19 coverage; review decoder changes".into());
+    if (complete,partial,accepted,valid,forms.len())!=(205,0,58742,59001,209){
+        return Err("unexpected prototype 23 coverage; review decoder changes".into());
     }
     Ok(())
 }
