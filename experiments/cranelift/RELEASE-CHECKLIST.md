@@ -30,3 +30,5 @@ Status: report-only CI; this document is a technical preparation checklist, not 
 5. Increase the bounded budget only if the log shows progress rather than a reproducible fault. Keep experimental VMU and controller files separate from the established Test 56 build.
 
 Native persistent code cache remains disabled in the launcher pending a trusted per-user key provider and integration. The first boot diagnostic does not depend on that cache.
+
+Prototype 60 implements the limited headless Linux source-and-binary package. The corresponding source is packaged together with the diagnostic; the SDL3/Vulkan graphical build is deliberately excluded. Review the produced archive and actual link evidence before wider distribution.

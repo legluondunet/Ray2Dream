@@ -231,3 +231,7 @@ Adds `--diagnose-boot` for a verified original CHD: headless, audio playback off
 ## Prototype 59: documented binary/source release gate and first-disc protocol
 
 Adds [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) with the actual requirements for reproducing the candidate build and preserving corresponding sources and upstream notices. It documents the first original-CHD diagnostic, which does not require the persistent native cache. The existing CI remains report-only; no combined binary or source bundle is published automatically. This checklist is not a license certification.
+
+## Prototype 60: Linux first-disc diagnostic package
+
+After successful headless tests, Linux CI stages the exact tested headless executable, original and dependency notices, the Git tree at the workflow SHA, locked vendored Cargo registry sources, build instructions and SHA-256 checksums. The source snapshot must resolve offline and the packaged executable must pass its three fixed runtime fixtures before upload. The package excludes the graphical frontend, external game data and user files. One short-lived Linux candidate artifact is uploaded only after the entire Linux job succeeds. Windows and graphical builds remain report-only. This is a limited experimental diagnostic, not a finished graphical release or an assurance of legal compliance.

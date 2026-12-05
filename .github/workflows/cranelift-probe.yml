@@ -130,6 +130,10 @@ jobs:
             echo "Expected invalid original rejection (2), got $rc"; exit 1
           fi
           echo 'PASS: full headless Cranelift boot executable built without generated game code; invalid CHD rejected' | tee -a probe-report.txt
+      - name: Prepare Linux headless diagnostic and exact source snapshot
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash experiments/cranelift/package-linux-diagnostic.sh
       - name: Static Rust backend on Windows (MSVC)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -270,7 +274,15 @@ jobs:
           & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-runtime | Tee-Object -FilePath probe-report.txt -Append
           if ($LASTEXITCODE -ne 0) { throw 'Graphical build synthetic runtime failed' }
           'PASS: static SDL3 and Rust graphical frontend linked (Windows)' | Tee-Object -FilePath probe-report.txt -Append
-      - name: Upload experiment results (no combined binary pending license review)
+      - name: Upload Linux diagnostic with corresponding source
+        if: success() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ray2DreamDiagnostic-linux-x86_64
+          path: diagnostic-package/
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload experiment results
         if: always()
         uses: actions/upload-artifact@v4
         with:
