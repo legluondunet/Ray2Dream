@@ -39,6 +39,11 @@ struct Frame {
     sh4::Ctx* live=nullptr;
 };
 static_assert(std::is_standard_layout_v<Frame> && offsetof(Frame,state)==0);
+struct DiscoveryEntry {
+    enum Kind:uint32_t { Block=0, External=1, Indirect=2, Unsupported=3, RuntimeControl=4 };
+    uint32_t kind,pc,words;
+};
+static_assert(sizeof(DiscoveryEntry)==12 && std::is_standard_layout_v<DiscoveryEntry>);
 using Read=uint32_t(*)(NativeState*,uint32_t,uint32_t);
 using Write=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
 using Service=void(*)(NativeState*,uint32_t,uint32_t,uint32_t);
@@ -48,6 +53,10 @@ extern "C" size_t ray2dream_bridge_state_size();
 extern "C" void* ray2dream_bridge_compile(const uint16_t*,size_t);
 extern "C" int ray2dream_bridge_execute(const void*,NativeState*,Read,Write,Service);
 extern "C" void ray2dream_bridge_free(void*);
+extern "C" void* ray2dream_bridge_discover(const uint16_t*,size_t,uint32_t,const uint32_t*,size_t,size_t);
+extern "C" size_t ray2dream_bridge_plan_count(const void*);
+extern "C" int ray2dream_bridge_plan_copy(const void*,DiscoveryEntry*,size_t);
+extern "C" void ray2dream_bridge_plan_free(void*);
 #endif
 struct Api {
 #ifndef RAY2DREAM_BRIDGE_STATIC
@@ -62,6 +71,10 @@ struct Api {
     void*(*compile)(const uint16_t*,size_t);
     int(*execute)(const void*,NativeState*,Read,Write,Service);
     void(*free_code)(void*);
+    void*(*discover)(const uint16_t*,size_t,uint32_t,const uint32_t*,size_t,size_t);
+    size_t(*plan_count)(const void*);
+    int(*plan_copy)(const void*,DiscoveryEntry*,size_t);
+    void(*plan_free)(void*);
     #ifndef RAY2DREAM_BRIDGE_STATIC
     template<class T> T symbol(const char* name){
 #ifdef _WIN32
@@ -79,6 +92,8 @@ struct Api {
         abi=&ray2dream_bridge_abi;size=&ray2dream_bridge_state_size;
         compile=&ray2dream_bridge_compile;execute=&ray2dream_bridge_execute;
         free_code=&ray2dream_bridge_free;
+        discover=&ray2dream_bridge_discover;plan_count=&ray2dream_bridge_plan_count;
+        plan_copy=&ray2dream_bridge_plan_copy;plan_free=&ray2dream_bridge_plan_free;
 #else
 #ifdef _WIN32
         handle=LoadLibraryA(path);
@@ -91,8 +106,12 @@ struct Api {
         compile=symbol<decltype(compile)>("ray2dream_bridge_compile");
         execute=symbol<decltype(execute)>("ray2dream_bridge_execute");
         free_code=symbol<decltype(free_code)>("ray2dream_bridge_free");
+        discover=symbol<decltype(discover)>("ray2dream_bridge_discover");
+        plan_count=symbol<decltype(plan_count)>("ray2dream_bridge_plan_count");
+        plan_copy=symbol<decltype(plan_copy)>("ray2dream_bridge_plan_copy");
+        plan_free=symbol<decltype(plan_free)>("ray2dream_bridge_plan_free");
 #endif
-        if(abi()!=5||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
+        if(abi()!=6||size()!=sizeof(NativeState))throw std::runtime_error("bridge ABI mismatch");
     }
     Api(const Api&)=delete;
     Api& operator=(const Api&)=delete;

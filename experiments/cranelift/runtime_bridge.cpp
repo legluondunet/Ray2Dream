@@ -342,6 +342,30 @@ static void test_block_plan(Api& api){
     std::cout<<"PASS: live RAM block plan, branches/calls/returns, instruction signatures, budget and explicit recompile\n";
 }
 
+static void test_discovery_bridge(Api& api){
+    constexpr uint32_t pc=0x8c010000;
+    constexpr uint16_t words[]={0xe103,0xe000,0x7001,0x4110,0x8bfc,
+        0xb002,0x0009,0xa003,0x0009,0x7005,0x000b,0x0009};
+    constexpr uint32_t end=pc+sizeof(words);
+    System sys;sys.install();
+    sys.ctx.pc=pc;sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+    for(size_t i=0;i<std::size(words);++i)sys.memory.write16(pc+2*i,words[i]);
+    BlockPlan plan(api);
+    const auto report=plan.discover_and_prepare(sys,pc,std::size(words),{pc},64);
+    require(report.size()==7&&plan.size()==5&&plan.compilations()==5,"discovery bridge count");
+    require(report[5].kind==DiscoveryEntry::External&&report[5].pc==end&&
+        report[6].kind==DiscoveryEntry::Indirect&&report[6].pc==pc+20,"discovery bridge diagnostics");
+    bool rejected=false;
+    try{(void)plan.discover_and_prepare(sys,pc,std::size(words),{pc+1},64);}
+    catch(const std::runtime_error&){rejected=true;}
+    require(rejected&&plan.size()==5&&plan.compilations()==5,"invalid discovery replaced plan");
+    auto result=plan.run(sys,end,32);
+    require(result.stop==BlockPlan::Stop::ReachedEnd&&result.blocks==7&&sys.ctx.r[0]==8,
+        "discovered plan execution");
+    require(plan.compilations()==5,"discovered plan compiled during execution");
+    std::cout<<"PASS: Rust discovery to C++ RAM plan, transactional preparation and native execution\n";
+}
+
 int main(int argc,char** argv){
     try{
 #ifdef RAY2DREAM_BRIDGE_STATIC
@@ -405,6 +429,7 @@ int main(int argc,char** argv){
         test_control_actions(api);
         test_native_irq(api);
         test_block_plan(api);
+        test_discovery_bridge(api);
         return 0;
     }catch(const std::exception& e){std::cerr<<"runtime bridge: "<<e.what()<<"\n";return 1;}
 }
