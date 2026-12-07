@@ -639,6 +639,42 @@ static void test_relocated_irq(Api& api){
     std::cout<<"PASS: native IRQ in separate vector RAM range, RTE and task-switch resume\n";
 }
 
+static void test_long_lazy_irq(Api& api){
+    constexpr uint32_t pc=0x8c010000,handler=0x8c000600,end=pc+0x200,
+        mmio=0x005f7000,dest=0x8c020000;
+    constexpr unsigned stores=160;
+    System sys;sys.install();sys.native_only=true;hle::Bios bios(sys);
+    Ack ack(sys);sys.memory.map_mmio(mmio,mmio+4,&ack);
+    sys.memory.write16(pc,0xe007);sys.memory.write16(pc+2,0x000b);
+    sys.memory.write16(pc+4,0x0009);
+    uint32_t at=handler;
+    auto emit=[&](uint16_t w){sys.memory.write16(at,w);at+=2;};
+    emit(0x2122); // acknowledge the pending interrupt
+    for(unsigned i=0;i<stores;++i){
+        emit(0x2322); // MOV.L R2,@R3 -- each store ends a lazy block
+        emit(0x7304); // ADD #4,R3
+    }
+    emit(0x002b);emit(0x0009); // RTE, NOP
+    auto& c=sys.ctx;c.pc=pc;c.pr=end;c.vbr=0x8c000000;
+    c.sr=sh4::SR_MD;c.r[15]=0x8c0ff000;
+    c.r_bank[1]=mmio;c.r_bank[2]=0x12345678;c.r_bank[3]=dest;
+    c.next_event=0;
+    sys.intc.set_pending(sh4::Irq::Irl9,true);
+    MultiPlan plan(api,true);
+    plan.add_range(pc,3,3);plan.add_range(handler,(at-handler)/2,(at-handler)/2);
+    auto result=run_boot_probe(plan,sys,bios,end,8,2);
+    require(!result.redirected&&result.dispatch.stop==MultiPlan::Stop::ReachedEnd&&
+        c.pc==end&&c.r[0]==7&&ack.count==1&&sys.interrupts_delivered==1&&
+        sys.nesting==0&&sys.frame_pcs.empty()&&!sys.native_exception_handler,
+        "long lazy IRQ must complete RTE and resume");
+    require(plan.compilations()>128&&sys.interpreter_runs==0&&sys.memory.faults().total()==0,
+        "long lazy IRQ discovery or native execution");
+    for(unsigned i=0;i<stores;++i)
+        require(sys.memory.read32(dest+4*i)==0x12345678,"long IRQ store missing");
+    require(sys.memory.read32(dest+4*stores)==0,"long IRQ writes beyond fixture");
+    std::cout<<"PASS: long lazy IRQ exceeds old 16-discovery/128-block limits, resumes exactly once\n";
+}
+
 static void test_boot_metadata(Api& api){
     constexpr uint32_t base=0x8c010000,link=0x0c010000,reloc=0x8c000600;
     // Main entry returns; extra seed reaches a separate routine. The relocation
@@ -959,6 +995,7 @@ int main(int argc,char** argv){
         test_boot_image(api);
         test_relocated_code(api);
         test_relocated_irq(api);
+        test_long_lazy_irq(api);
         test_boot_metadata(api);
         test_deferred_device_stop(api);
         test_native_only_guard();

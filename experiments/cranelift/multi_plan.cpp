@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "multi_plan.h"
+#include "boot_probe.h"
+#include <cstdio>
 #include "dream/runtime/hle/bios.h"
 
 namespace ray2dream::cranelift {
@@ -67,8 +69,13 @@ void MultiPlan::run_exception(System& sys,size_t budget,size_t discovery_budget,
     if(!sys.in_exception_frame()||sys.advancing_for_device)
         throw std::runtime_error("multi-range exception dispatch outside safe boundary");
     const auto result=run(sys,0xffffffffu,budget,discovery_budget,bios);
-    if(result.stop!=Stop::ExceptionReturn)
-        throw std::runtime_error("multi-range exception handler did not complete RTE: PC "+
-            std::to_string(sys.ctx.pc)+", stop "+std::to_string(static_cast<int>(result.stop)));
+    if(result.stop!=Stop::ExceptionReturn){
+        char reason[320];
+        std::snprintf(reason,sizeof reason,
+            "multi-range exception handler did not complete RTE: PC 0x%08x, stop %s (%d), blocks %zu/%zu, services %zu, discoveries %zu/%zu, native status %d",
+            sys.ctx.pc,stop_name(result.stop),static_cast<int>(result.stop),
+            result.blocks,budget,result.services,result.discoveries,discovery_budget,result.native_status);
+        throw std::runtime_error(reason);
+    }
 }
 }

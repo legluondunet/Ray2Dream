@@ -90,7 +90,11 @@ BootProbeResult run_boot_probe(MultiPlan& plan,System& sys,hle::Bios& bios,
     sys.native_exception_handler=[&](sh4::Ctx& c,Memory& m){
         if(&c!=&sys.ctx||&m!=&sys.memory)
             throw std::runtime_error("unexpected native exception context");
-        plan.run_exception(sys,128,16,&bios);
+        // A real IRQ may enter a relocated vector, then call many previously
+        // unseen functions. Keep a separate finite budget for the entire frame,
+        // not the tiny diagnostic limit used by the initial synthetic fixtures.
+        constexpr size_t irq_blocks=65536,irq_discoveries=4096;
+        plan.run_exception(sys,irq_blocks,irq_discoveries,&bios);
     };
     BootProbeResult result;
     try{result.dispatch=plan.run(sys,end,budget,discovery_budget,&bios);}

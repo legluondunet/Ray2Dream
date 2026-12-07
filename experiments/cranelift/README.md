@@ -239,3 +239,7 @@ After successful headless tests, Linux CI stages the exact tested headless execu
 ## Prototype 61: Windows x64 diagnostic package
 
 Extends the validated headless packaging path to the MSVC Windows executable. The import table is checked for unexpected SDL3, Vulkan, bridge and CHD DLL dependencies; the source snapshot and packaged synthetic tests remain mandatory. One Windows artifact is staged before the graphical build and published only after the Windows job succeeds. The test machine needs no developer tools; the standard Visual C++ x64 runtime may still be required. No original game data is packaged.
+
+## Prototype 62: first original-disc IRQ discovery budget
+
+The USA original-disc diagnostic reached 17 video frames and its first IRQ, with no legacy interpreter activity or unmapped accesses. It stopped with `DiscoveryLimit` (6) at PC 0x8c0e39b2. The IRQ callback previously allowed only 16 discoveries and 128 executed blocks for the entire exception. It now permits 4096 discoveries and 65536 blocks per frame while retaining a finite safety limit and no interpreter fallback. Failure diagnostics name the stop and report actual budget usage and hexadecimal PC. An independently authored 160-store synthetic IRQ crosses both old limits and checks the RTE, single interrupt acknowledgement, memory results and normal return. Real-disc retest remains required.
