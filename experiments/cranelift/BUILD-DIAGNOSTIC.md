@@ -26,3 +26,7 @@ The packaged binary is the tested headless target renamed Ray2DreamDiagnostic.
 The build-info.txt adjacent to the binary records the tested toolchain and
 linkage. Different hosts need not produce byte-identical binaries. The Rust
 vendor snapshot supports offline Cargo builds with the already installed toolchain.
+
+## Windows x64
+
+Use the MSVC x64 Rust toolchain 1.100.1, Visual Studio 2022 C++ tools, CMake and Python. Follow the Windows `Static Rust backend on Windows (MSVC)` step in `.github/workflows/cranelift-probe.yml` for Cargo's native import library resolution and CMake configuration. Run the same offline Cargo commands from this source snapshot. The packaged executable comes from `static-build/Release/ray2dream-cranelift-boot.exe` before enabling the graphical frontend. `build-info.txt` records the PE import dependencies. The regular Visual C++ x64 runtime may be necessary on the test machine.

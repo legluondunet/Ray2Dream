@@ -235,3 +235,7 @@ Adds [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) with the actual requirements f
 ## Prototype 60: Linux first-disc diagnostic package
 
 After successful headless tests, Linux CI stages the exact tested headless executable, original and dependency notices, the Git tree at the workflow SHA, locked vendored Cargo registry sources, build instructions and SHA-256 checksums. The source snapshot must resolve offline and the packaged executable must pass its three fixed runtime fixtures before upload. The package excludes the graphical frontend, external game data and user files. One short-lived Linux candidate artifact is uploaded only after the entire Linux job succeeds. Windows and graphical builds remain report-only. This is a limited experimental diagnostic, not a finished graphical release or an assurance of legal compliance.
+
+## Prototype 61: Windows x64 diagnostic package
+
+Extends the validated headless packaging path to the MSVC Windows executable. The import table is checked for unexpected SDL3, Vulkan, bridge and CHD DLL dependencies; the source snapshot and packaged synthetic tests remain mandatory. One Windows artifact is staged before the graphical build and published only after the Windows job succeeds. The test machine needs no developer tools; the standard Visual C++ x64 runtime may still be required. No original game data is packaged.

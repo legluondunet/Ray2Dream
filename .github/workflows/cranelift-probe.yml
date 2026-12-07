@@ -186,6 +186,20 @@ jobs:
           # The expected native exit code must not become the PowerShell step result.
           $global:LASTEXITCODE = 0
           'PASS: full headless Cranelift boot executable built without generated game code; invalid CHD rejected' | Tee-Object -FilePath probe-report.txt -Append
+      - name: Inspect Windows headless executable imports
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
+          if (!$dumpbin -or !(Test-Path $dumpbin)) { throw 'MSVC dumpbin not found' }
+          & $dumpbin /DEPENDENTS static-build/Release/ray2dream-cranelift-boot.exe | Tee-Object -FilePath windows-headless-linkage.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Select-String -Quiet -Pattern 'SDL3\.dll|vulkan-1\.dll|ray2dream_cranelift_bridge\.dll|chdr\.dll' windows-headless-linkage.txt) { throw 'Unexpected headless dependency' }
+      - name: Prepare Windows headless diagnostic and exact source snapshot
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash experiments/cranelift/package-linux-diagnostic.sh
       - name: Linux graphical frontend prerequisites (build runner only)
         if: runner.os == 'Linux'
         shell: bash
@@ -279,6 +293,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Ray2DreamDiagnostic-linux-x86_64
+          path: diagnostic-package/
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload Windows diagnostic with corresponding source
+        if: success() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ray2DreamDiagnostic-windows-x86_64
           path: diagnostic-package/
           retention-days: 3
           if-no-files-found: error
