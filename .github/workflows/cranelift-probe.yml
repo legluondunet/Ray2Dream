@@ -288,6 +288,9 @@ jobs:
           & ./static-build/Release/ray2dream-cranelift-boot.exe --self-test-runtime | Tee-Object -FilePath probe-report.txt -Append
           if ($LASTEXITCODE -ne 0) { throw 'Graphical build synthetic runtime failed' }
           'PASS: static SDL3 and Rust graphical frontend linked (Windows)' | Tee-Object -FilePath probe-report.txt -Append
+      - name: Package graphical preview alongside headless diagnostic
+        shell: bash
+        run: bash experiments/cranelift/package-graphical-preview.sh
       - name: Upload Linux diagnostic with corresponding source
         if: success() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
