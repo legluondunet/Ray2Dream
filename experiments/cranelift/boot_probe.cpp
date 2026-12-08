@@ -93,7 +93,10 @@ BootProbeResult run_boot_probe(MultiPlan& plan,System& sys,hle::Bios& bios,
         // A real IRQ may enter a relocated vector, then call many previously
         // unseen functions. Keep a separate finite budget for the entire frame,
         // not the tiny diagnostic limit used by the initial synthetic fixtures.
-        constexpr size_t irq_blocks=65536,irq_discoveries=4096;
+        // Original USA boot reached a long-running handler after 451 frames.
+        // 4 Mi dispatch operations remain a hard per-frame bound; this is not
+        // a retry or a waiver of unsupported instructions/memory faults.
+        constexpr size_t irq_blocks=4194304,irq_discoveries=4096;
         plan.run_exception(sys,irq_blocks,irq_discoveries,&bios);
     };
     BootProbeResult result;

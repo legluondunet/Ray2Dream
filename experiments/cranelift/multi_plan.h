@@ -16,6 +16,11 @@ public:
     void prepare(System& sys,uint32_t base,const std::vector<uint32_t>& seeds);
     Result run(System& sys,uint32_t end,size_t budget,size_t discovery_budget,hle::Bios* bios=nullptr);
     void run_exception(System& sys,size_t budget,size_t discovery_budget,hle::Bios* bios=nullptr);
+    struct ExceptionStats {
+        uint64_t started=0,returned=0,blocks=0,services=0,max_work=0,max_cycles=0;
+        uint32_t max_work_entry=0;
+    };
+    const ExceptionStats& exception_stats()const noexcept{return exception_stats_;}
     size_t compilations()const noexcept;
 private:
     struct Region {
@@ -29,6 +34,7 @@ private:
         }
     };
     Region* find(uint32_t pc)const noexcept;
+    ExceptionStats exception_stats_;
     Api& api_;
     bool lazy_;
     std::vector<std::unique_ptr<Region>> regions_;

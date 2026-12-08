@@ -2863,6 +2863,7 @@ int main(int argc, char** argv) {
     struct NativeDiagnostics {
         size_t prepared=0,generated=0,reused=0,blocks=0,services=0,discoveries=0,slices=0,redirects=0;
         bool incomplete=false,in_slice=false;
+        ray2dream::cranelift::MultiPlan::ExceptionStats irq;
     } native_diag;
     std::string native_failure;
 #endif
@@ -2878,6 +2879,7 @@ int main(int argc, char** argv) {
                 ~Collect(){
                     d.prepared=plan.compilations();d.generated=api.pool_compilations();
                     d.reused=api.pool_hits();d.incomplete|=d.in_slice;
+                    d.irq=plan.exception_stats();
                 }
             } collect{native_diag,api,plan};
             const BootImage image{cfg.load_address,cfg.entry,bytes.size()/2};
@@ -3122,6 +3124,16 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(sys.interpreter_runs),
         static_cast<unsigned long long>(sys.interpreted_instructions));
     text+=native_summary;
+    char irq_summary[512];
+    const auto& irq=native_diag.irq;
+    std::snprintf(irq_summary,sizeof irq_summary,
+        "exception_frames_started=%llu exception_frames_returned=%llu completed_exception_blocks=%llu completed_exception_services=%llu\n"
+        "max_completed_exception_work=%llu max_completed_exception_entry=%08x max_completed_exception_cycles=%llu\n",
+        static_cast<unsigned long long>(irq.started),static_cast<unsigned long long>(irq.returned),
+        static_cast<unsigned long long>(irq.blocks),static_cast<unsigned long long>(irq.services),
+        static_cast<unsigned long long>(irq.max_work),irq.max_work_entry,
+        static_cast<unsigned long long>(irq.max_cycles));
+    text+=irq_summary;
     text+=std::string("diagnostic_first_ta=")+(diagnose_boot?"1\n":"0\n");
     text+=std::string("volatile_vmu=")+((diagnose_boot||synthetic_ta)?"1\n":"0\n");
     if(!native_failure.empty())text+="native_failure="+native_failure+"\n";

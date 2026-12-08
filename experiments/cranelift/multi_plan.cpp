@@ -68,13 +68,25 @@ MultiPlan::Result MultiPlan::run(System& sys,uint32_t end,size_t budget,size_t d
 void MultiPlan::run_exception(System& sys,size_t budget,size_t discovery_budget,hle::Bios* bios){
     if(!sys.in_exception_frame()||sys.advancing_for_device)
         throw std::runtime_error("multi-range exception dispatch outside safe boundary");
+    const auto entry=sys.ctx.pc,interrupted=sys.ctx.spc,irq=sys.memory.intevt;
+    const auto start_cycles=sys.ctx.cycles;
+    ++exception_stats_.started;
     const auto result=run(sys,0xffffffffu,budget,discovery_budget,bios);
-    if(result.stop!=Stop::ExceptionReturn){
-        char reason[320];
+    const auto elapsed=sys.ctx.cycles>=start_cycles?sys.ctx.cycles-start_cycles:0;
+    if(result.stop==Stop::ExceptionReturn){
+        auto& stats=exception_stats_;
+        ++stats.returned;stats.blocks+=result.blocks;stats.services+=result.services;
+        const uint64_t work=uint64_t(result.blocks)+result.services;
+        if(work>stats.max_work){stats.max_work=work;stats.max_work_entry=entry;}
+        if(elapsed>stats.max_cycles)stats.max_cycles=elapsed;
+    }else{
+        char reason[640];
         std::snprintf(reason,sizeof reason,
-            "multi-range exception handler did not complete RTE: PC 0x%08x, stop %s (%d), blocks %zu/%zu, services %zu, discoveries %zu/%zu, native status %d",
+            "multi-range exception handler did not complete RTE: PC 0x%08x, stop %s (%d), blocks %zu/%zu, services %zu, discoveries %zu/%zu, native status %d; entry=0x%08x interrupted_pc=0x%08x intevt=0x%08x elapsed_cycles=%llu scheduler_now=%llu next_event=%llu",
             sys.ctx.pc,stop_name(result.stop),static_cast<int>(result.stop),
-            result.blocks,budget,result.services,result.discoveries,discovery_budget,result.native_status);
+            result.blocks,budget,result.services,result.discoveries,discovery_budget,result.native_status,
+            entry,interrupted,irq,static_cast<unsigned long long>(elapsed),
+            static_cast<unsigned long long>(sys.sched.now()),static_cast<unsigned long long>(sys.ctx.next_event));
         throw std::runtime_error(reason);
     }
 }

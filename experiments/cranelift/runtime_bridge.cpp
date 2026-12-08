@@ -675,6 +675,47 @@ static void test_long_lazy_irq(Api& api){
     std::cout<<"PASS: long lazy IRQ exceeds old 16-discovery/128-block limits, resumes exactly once\n";
 }
 
+static void test_irq_execution_budget(Api& api){
+    constexpr uint32_t pc=0x8c010000,handler=0x8c000600,end=pc+0x200,mmio=0x005f7000;
+    constexpr uint32_t iterations=100000;
+    // Acknowledge, count down using a real SH-4 conditional loop, then RTE.
+    constexpr uint16_t words[]={0x2132,0x4210,0x8bfd,0x002b,0x0009};
+    for(bool short_budget:{true,false}){
+        System sys;sys.install();sys.native_only=true;hle::Bios bios(sys);
+        Ack ack(sys);sys.memory.map_mmio(mmio,mmio+4,&ack);
+        sys.memory.write16(pc,0xe007);sys.memory.write16(pc+2,0x000b);sys.memory.write16(pc+4,0x0009);
+        for(size_t i=0;i<std::size(words);++i)sys.memory.write16(handler+2*i,words[i]);
+        auto& c=sys.ctx;c.pc=pc;c.pr=end;c.vbr=0x8c000000;c.sr=sh4::SR_MD;c.r[15]=0x8c0ff000;
+        c.r_bank[1]=mmio;c.r_bank[2]=iterations;c.r_bank[3]=1;c.next_event=0;
+        sys.intc.set_pending(sh4::Irq::Irl9,true);
+        MultiPlan plan(api,true);plan.add_range(pc,3,3);plan.add_range(handler,std::size(words),std::size(words));
+        if(short_budget){
+            sys.native_exception_handler=[&](sh4::Ctx&,Memory&){plan.run_exception(sys,65536,4096,&bios);};
+            bool limited=false;
+            try{(void)plan.run(sys,end,8,2,&bios);}
+            catch(const std::runtime_error& e){
+                const std::string message=e.what();
+                limited=message.find("stop budget (1)")!=std::string::npos&&message.find("elapsed_cycles=")!=std::string::npos;
+            }
+            require(limited&&plan.exception_stats().started==1&&plan.exception_stats().returned==0,
+                "old IRQ work budget must stop and report context");
+        }else{
+            const auto result=run_boot_probe(plan,sys,bios,end,8,2);
+            const auto& stats=plan.exception_stats();
+            require(!result.redirected&&result.dispatch.stop==MultiPlan::Stop::ReachedEnd&&c.pc==end&&c.r[0]==7,
+                "long IRQ loop must resume main program");
+            require(stats.started==1&&stats.returned==1&&stats.max_work>65536&&
+                stats.max_work_entry==handler&&stats.max_cycles>=iterations&&c.r_bank[2]==0,
+                "long IRQ loop accounting or countdown");
+        }
+        require(ack.count==1&&sys.interrupts_delivered==1&&sys.nesting==0&&
+            sys.frame_pcs.empty()&&sys.interpreter_runs==0&&sys.memory.faults().total()==0,
+            "IRQ frame, acknowledgement or execution mismatch");
+        sys.native_exception_handler={};
+    }
+    std::cout<<"PASS: IRQ work limit is explicit; 100000-iteration IRQ resumes without legacy fallback\n";
+}
+
 static void test_boot_metadata(Api& api){
     constexpr uint32_t base=0x8c010000,link=0x0c010000,reloc=0x8c000600;
     // Main entry returns; extra seed reaches a separate routine. The relocation
@@ -996,6 +1037,7 @@ int main(int argc,char** argv){
         test_relocated_code(api);
         test_relocated_irq(api);
         test_long_lazy_irq(api);
+        test_irq_execution_budget(api);
         test_boot_metadata(api);
         test_deferred_device_stop(api);
         test_native_only_guard();
