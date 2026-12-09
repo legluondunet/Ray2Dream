@@ -747,6 +747,49 @@ static void test_native_profile(Api& api){
     std::cout<<"PASS: opt-in native timing samples, identical guest cycles and RAM with profiling disabled/enabled\n";
 }
 
+static void test_lookup_cache(Api& api){
+    constexpr uint32_t a=0x8c010000,b=a+8192,end=0x8c030000;
+    // Distinct entries collide in the direct-mapped index. Every call must
+    // select the correct PC, including after a stale block is rebuilt.
+    for(bool enabled:{false,true}){
+        api.lookup_cache_enabled=enabled;api.profile_enabled=true;api.profile={};
+        api.lookup_cache_hits=api.lookup_cache_misses=0;
+        System sys;sys.install();sys.native_only=true;
+        for(auto pc:{a,b}){
+            sys.memory.write16(pc,pc==a?0xe003:0xe007);
+            sys.memory.write16(pc+2,0x000b);sys.memory.write16(pc+4,0x0009);
+        }
+        BlockPlan plan(api);plan.configure_lazy(a,(b-a)/2+3);
+        auto call=[&](uint32_t pc,uint32_t expected){
+            sys.ctx.pc=pc;sys.ctx.pr=end;sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+            const auto r=plan.run_resolving(sys,end,8,2);
+            require(r.stop==BlockPlan::Stop::ReachedEnd&&r.blocks==1&&sys.ctx.r[0]==expected,
+                "lookup cache returned wrong or stale block");
+        };
+        call(a,3);call(a,3);call(b,7);call(b,7);call(a,3);
+        sys.memory.write16(a,0xe005);call(a,5);call(a,5);call(b,7);
+        require(plan.compilations()==3&&sys.memory.faults().total()==0,
+            "lookup cache stale invalidation");
+        require(enabled?(api.lookup_cache_hits>0&&api.lookup_cache_misses>0):
+            (api.lookup_cache_hits==0&&api.lookup_cache_misses==0),"lookup cache counters");
+    }
+    api.lookup_cache_enabled=true;api.profile_enabled=false;api.profile={};
+    api.lookup_cache_hits=api.lookup_cache_misses=0;
+    // Static plan replacement must also invalidate every cached node pointer.
+    System sys;sys.install();
+    sys.memory.write16(a,0xe003);sys.memory.write16(a+2,0x000b);sys.memory.write16(a+4,0x0009);
+    BlockPlan plan(api);
+    auto run=[&](uint32_t expected){
+        sys.ctx.pc=a;sys.ctx.pr=end;sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+        require(plan.run(sys,end,4).stop==BlockPlan::Stop::ReachedEnd&&sys.ctx.r[0]==expected,
+            "lookup cache after static replacement");
+    };
+    plan.discover_and_prepare(sys,a,3,{a},8);run(3);
+    sys.memory.write16(a,0xe005);
+    plan.discover_and_prepare(sys,a,3,{a},8);run(5);
+    std::cout<<"PASS: native lookup cache hits, collisions, stale RAM and static replacement; reference mode equivalent\n";
+}
+
 static void test_boot_metadata(Api& api){
     constexpr uint32_t base=0x8c010000,link=0x0c010000,reloc=0x8c000600;
     // Main entry returns; extra seed reaches a separate routine. The relocation
@@ -1070,6 +1113,7 @@ int main(int argc,char** argv){
         test_long_lazy_irq(api);
         test_irq_execution_budget(api);
         test_native_profile(api);
+        test_lookup_cache(api);
         test_boot_metadata(api);
         test_deferred_device_stop(api);
         test_native_only_guard();

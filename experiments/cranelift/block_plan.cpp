@@ -36,6 +36,22 @@ void BlockPlan::configure_lazy(uint32_t base,size_t count){
         throw std::runtime_error("invalid lazy RAM range");
     lazy_=true;image_base_=base;image_count_=count;
 }
+BlockPlan::Entry* BlockPlan::lookup_entry(uint32_t pc){
+    if(!api_.lookup_cache_enabled){
+        auto it=entries_.find(pc);
+        return it==entries_.end()?nullptr:&it->second;
+    }
+    auto& slot=lookup_[lookup_index(pc)];
+    if(slot.entry&&slot.key==pc){
+        if(api_.profile_enabled)++api_.lookup_cache_hits;
+        return slot.entry;
+    }
+    if(api_.profile_enabled)++api_.lookup_cache_misses;
+    auto it=entries_.find(pc);
+    if(it==entries_.end())return nullptr;
+    slot={pc,&it->second};
+    return slot.entry;
+}
 void BlockPlan::erase_entry(uint32_t pc){
     auto it=entries_.find(pc);
     if(it==entries_.end())return;
@@ -46,6 +62,8 @@ void BlockPlan::erase_entry(uint32_t pc){
             if(owners->second.empty())delay_owners_.erase(owners);
         }
     }
+    auto& slot=lookup_[lookup_index(pc)];
+    if(slot.entry&&slot.key==pc)slot={};
     entries_.erase(it);
 }
 bool BlockPlan::known_delay_slot(System& sys,uint32_t pc){
@@ -128,6 +146,7 @@ std::vector<DiscoveryEntry> BlockPlan::discover_and_prepare(System& sys,uint32_t
             ++staged.compilations_;
         }
     }
+    lookup_.fill(LookupSlot{});
     entries_=std::move(staged.entries_);
     compilations_+=staged.compilations_;
     image_base_=base;image_count_=count;discovery_limit_=limit;seeds_=std::move(next_seeds);
@@ -181,9 +200,9 @@ BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget,hle::Bio
         }
         const bool sampled=api_.profile_enabled&&api_.profile.sample_next();
         const auto begin=sampled?ProfileClock::now():ProfileClock::time_point{};
-        auto it=entries_.find(key);
-        if(it==entries_.end())return stop(Stop::Missing);
-        if(!signature_matches(sys,key,it->second.words)){
+        auto* entry=lookup_entry(key);
+        if(!entry)return stop(Stop::Missing);
+        if(!signature_matches(sys,key,entry->words)){
             erase_entry(key);
             return stop(Stop::Changed);
         }
@@ -191,7 +210,7 @@ BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget,hle::Bio
         // lookup, stop, or exception never causes any guest work to be repeated.
         ProfileSample sample;
         if(sampled)sample.lookup_ns=profile_ns(begin);
-        const int status=execute_live(api_,it->second.code.get(),sys,sampled?&sample:nullptr);
+        const int status=execute_live(api_,entry->code.get(),sys,sampled?&sample:nullptr);
         if(sampled&&status==0)api_.profile.record(sample);
         ++done;
         if(status==10)return stop(Stop::ExceptionReturn,status);

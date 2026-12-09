@@ -147,6 +147,8 @@ struct Api {
     // must outlive all plans and returned handles (single runtime thread).
     std::shared_ptr<void> acquire(const std::vector<uint16_t>& words);
     bool profile_enabled=false;
+    bool lookup_cache_enabled=true;
+    uint64_t lookup_cache_hits=0,lookup_cache_misses=0;
     NativeProfile profile;
     size_t pool_compilations()const noexcept{return pool_compilations_;}
     size_t pool_hits()const noexcept{return pool_hits_;}

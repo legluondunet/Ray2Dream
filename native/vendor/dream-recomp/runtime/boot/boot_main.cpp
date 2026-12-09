@@ -1546,7 +1546,7 @@ int main(int argc, char** argv) {
     // remains bounded unless the caller explicitly requests a larger budget.
     size_t native_slice_limit=0;
     bool native_slice_limit_set=false;
-    bool diagnose_boot=false,profile_native=false;
+    bool diagnose_boot=false,profile_native=false,reference_lookup=false;
 #endif
     std::string config, report, sample_file, dump;
     std::filesystem::path state_dir="savestates";
@@ -1651,6 +1651,7 @@ int main(int argc, char** argv) {
             native_slice_limit=n;native_slice_limit_set=true;
         } else if(!std::strcmp(argv[i],"--diagnose-boot")) diagnose_boot=true;
         else if(!std::strcmp(argv[i],"--profile-native")) profile_native=true;
+        else if(!std::strcmp(argv[i],"--native-lookup-reference")) reference_lookup=true;
         else
 #endif
         if (!std::strcmp(argv[i], "--disc") && i+1<argc) original_disc=argv[++i];
@@ -1790,6 +1791,7 @@ int main(int argc, char** argv) {
                       "  --diagnose-boot      headless first-TA test, in-memory VMU, separate log\n"
                       "  --max-frames N / --max-seconds S / --stop-on-ta\n"
                       "  --profile-native  sample native block host timings (opt-in)\n"
+                      "  --native-lookup-reference  use original tree lookup for A/B benchmark\n"
                       "  --report FILE  diagnostic report\n"
                       "  --vmu FILE     explicitly choose a memory card\n"
                       "Save states, legacy --config, interpreter and replay are unavailable.\n"
@@ -2867,6 +2869,7 @@ int main(int argc, char** argv) {
         bool incomplete=false,in_slice=false;
         ray2dream::cranelift::MultiPlan::ExceptionStats irq;
         ray2dream::cranelift::NativeProfile profile;
+        uint64_t lookup_hits=0,lookup_misses=0;
     } native_diag;
     std::string native_failure;
 #endif
@@ -2876,6 +2879,7 @@ int main(int argc, char** argv) {
             using namespace ray2dream::cranelift;
             Api api(nullptr);
             api.profile_enabled=profile_native;
+            api.lookup_cache_enabled=!reference_lookup;
             MultiPlan plan(api,true);
             // Capture counters before plan/Api destruction, including typed device stops.
             struct Collect {
@@ -2884,6 +2888,7 @@ int main(int argc, char** argv) {
                     d.prepared=plan.compilations();d.generated=api.pool_compilations();
                     d.reused=api.pool_hits();d.incomplete|=d.in_slice;
                     d.irq=plan.exception_stats();d.profile=api.profile;
+                    d.lookup_hits=api.lookup_cache_hits;d.lookup_misses=api.lookup_cache_misses;
                 }
             } collect{native_diag,api,plan};
             const BootImage image{cfg.load_address,cfg.entry,bytes.size()/2};
@@ -3138,7 +3143,9 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(irq.max_work),irq.max_work_entry,
         static_cast<unsigned long long>(irq.max_cycles));
     text+=irq_summary;
+    text+=std::string("native_lookup=")+(reference_lookup?"reference_tree\n":"direct_mapped_4096\n");
     if(profile_native){
+        text+="lookup_cache_hits="+std::to_string(native_diag.lookup_hits)+" lookup_cache_misses="+std::to_string(native_diag.lookup_misses)+"\n";
         const auto& p=native_diag.profile;const auto& s=p.totals;
         char profile_summary[768];
         std::snprintf(profile_summary,sizeof profile_summary,

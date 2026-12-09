@@ -50,6 +50,14 @@ private:
     struct Entry { std::vector<uint16_t> words; Code code; uint32_t delay_slot=0; };
     Api& api_;
     std::map<uint32_t,Entry> entries_;
+    // Non-owning direct-mapped lookup cache. std::map node addresses are
+    // stable until erase; clear the affected slot before erasing a node
+    // and all slots before replacing the map. RAM signatures are still checked.
+    static constexpr size_t lookup_slots=4096;
+    struct LookupSlot { uint32_t key=0; Entry* entry=nullptr; };
+    std::array<LookupSlot,lookup_slots> lookup_{};
+    static size_t lookup_index(uint32_t pc) noexcept{return (pc>>1)&(lookup_slots-1);}
+    Entry* lookup_entry(uint32_t pc);
     size_t compilations_=0;
     uint32_t image_base_=0;
     size_t image_count_=0,discovery_limit_=0,extensions_=0;
