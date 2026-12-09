@@ -46,7 +46,10 @@ if [[ -d "$headers/vk_video" ]]; then cp -R "$headers/vk_video" "$work/vulkan-he
   "$glslc" --version
   printf 'Vulkan loader is externally provided, not bundled.\n'
 } > "$work/BUILD-INFO.txt"
-tar -czf "$pkg/graphical-dependencies.tar.gz" -C "$work" .
+# GNU tar interprets a drive-letter colon as a remote archive host.
+# Write through stdout so the shell, not tar, opens the local archive.
+tar -czf - -C "$work" . > "$pkg/graphical-dependencies.tar.gz"
+tar -tzf - < "$pkg/graphical-dependencies.tar.gz" > /dev/null
 cp "$binary" "$pkg/$exe"
 cp -a dependency-notices/. "$pkg/dependency-notices/"
 # Test the actual staged preview, including its non-graphical synthetic path.
