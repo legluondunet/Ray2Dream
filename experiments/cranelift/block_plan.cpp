@@ -179,13 +179,20 @@ BlockPlan::Result BlockPlan::run(System& sys,uint32_t end,size_t budget,hle::Bio
             ++services;
             continue;
         }
+        const bool sampled=api_.profile_enabled&&api_.profile.sample_next();
+        const auto begin=sampled?ProfileClock::now():ProfileClock::time_point{};
         auto it=entries_.find(key);
         if(it==entries_.end())return stop(Stop::Missing);
         if(!signature_matches(sys,key,it->second.words)){
             erase_entry(key);
             return stop(Stop::Changed);
         }
-        const int status=execute_live(api_,it->second.code.get(),sys);
+        // A sample is recorded only for successful ordinary blocks. A failed
+        // lookup, stop, or exception never causes any guest work to be repeated.
+        ProfileSample sample;
+        if(sampled)sample.lookup_ns=profile_ns(begin);
+        const int status=execute_live(api_,it->second.code.get(),sys,sampled?&sample:nullptr);
+        if(sampled&&status==0)api_.profile.record(sample);
         ++done;
         if(status==10)return stop(Stop::ExceptionReturn,status);
         // No interpreter retry: a failed block may already have written memory.

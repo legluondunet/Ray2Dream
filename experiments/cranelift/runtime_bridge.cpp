@@ -716,6 +716,37 @@ static void test_irq_execution_budget(Api& api){
     std::cout<<"PASS: IRQ work limit is explicit; 100000-iteration IRQ resumes without legacy fallback\n";
 }
 
+static void test_native_profile(Api& api){
+    constexpr uint32_t pc=0x8c010000,dest=0x8c020000;
+    // Store then branch back; equal workloads with and without profiling.
+    constexpr uint16_t words[]={0x2122,0xaffd,0x0009};
+    constexpr size_t budget=NativeProfile::interval*3;
+    uint64_t cycles=0;
+    for(bool enabled:{false,true}){
+        api.profile_enabled=enabled;api.profile={};
+        System sys;sys.install();sys.native_only=true;
+        for(size_t i=0;i<std::size(words);++i)sys.memory.write16(pc+2*i,words[i]);
+        sys.ctx.pc=pc;sys.ctx.r[1]=dest;sys.ctx.r[2]=0x12345678;
+        sys.ctx.next_event=std::numeric_limits<uint64_t>::max();
+        BlockPlan plan(api);plan.configure_lazy(pc,std::size(words));
+        const auto r=plan.run_resolving(sys,0xffffffffu,budget,8);
+        require(r.stop==BlockPlan::Stop::Budget&&r.blocks==budget&&
+            sys.memory.read32(dest)==0x12345678&&sys.memory.faults().total()==0,
+            "profile fixture execution");
+        if(!enabled){
+            cycles=sys.ctx.cycles;
+            require(api.profile.attempts==0&&api.profile.samples==0&&api.profile.compile_calls==0,
+                "disabled profile recorded timings");
+        }else{
+            require(sys.ctx.cycles==cycles&&api.profile.samples>=2&&
+                api.profile.totals.bus_calls>0&&api.profile.compile_calls>0,
+                "sampled timings missing or changed execution");
+        }
+    }
+    api.profile_enabled=false;api.profile={};
+    std::cout<<"PASS: opt-in native timing samples, identical guest cycles and RAM with profiling disabled/enabled\n";
+}
+
 static void test_boot_metadata(Api& api){
     constexpr uint32_t base=0x8c010000,link=0x0c010000,reloc=0x8c000600;
     // Main entry returns; extra seed reaches a separate routine. The relocation
@@ -1038,6 +1069,7 @@ int main(int argc,char** argv){
         test_relocated_irq(api);
         test_long_lazy_irq(api);
         test_irq_execution_budget(api);
+        test_native_profile(api);
         test_boot_metadata(api);
         test_deferred_device_stop(api);
         test_native_only_guard();

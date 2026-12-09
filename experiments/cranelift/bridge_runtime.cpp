@@ -9,7 +9,9 @@ std::shared_ptr<void> Api::acquire(const std::vector<uint16_t>& words){
         if(auto code=found->second.lock()){++pool_hits_;return code;}
         code_pool_.erase(found);
     }
+    const auto begin=profile_enabled?ProfileClock::now():ProfileClock::time_point{};
     void* raw=compile(words.data(),words.size());
+    if(profile_enabled){++profile.compile_calls;profile.compile_ns+=profile_ns(begin);}
     if(!raw)return {};
     std::shared_ptr<void> code(raw,free_code);
     ++pool_compilations_;
@@ -61,9 +63,18 @@ static bool sync_after(NativeState* s,Frame& frame){
     s->regs[70]=current.regs[70];
     return true;
 }
+// Timing is inclusive of CPU publication, memory access and synchronization;
+// this is a subset of native_ns, not an additional disjoint stage.
+struct BusTiming {
+    ProfileSample* sample;
+    ProfileClock::time_point begin;
+    explicit BusTiming(ProfileSample* s):sample(s),begin(s?ProfileClock::now():ProfileClock::time_point{}){}
+    ~BusTiming(){if(sample){++sample->bus_calls;sample->bus_ns+=profile_ns(begin);}}
+};
 uint32_t read_bus(NativeState* s,uint32_t addr,uint32_t width) noexcept{
     auto& frame=*reinterpret_cast<Frame*>(s);
     auto& bus=*frame.bus;
+    BusTiming timing(frame.profile);
     try{
         if(frame.live)unpack(*s,*frame.live);
         const auto faults=bus.faults().total();
@@ -82,6 +93,7 @@ uint32_t read_bus(NativeState* s,uint32_t addr,uint32_t width) noexcept{
 void write_bus(NativeState* s,uint32_t addr,uint32_t width,uint32_t val) noexcept{
     auto& frame=*reinterpret_cast<Frame*>(s);
     auto& bus=*frame.bus;
+    BusTiming timing(frame.profile);
     try{
         if(frame.live)unpack(*s,*frame.live);
         const auto faults=bus.faults().total();
@@ -111,10 +123,13 @@ NativeState pack(const sh4::Ctx& c){
 }
 // Bus callbacks publish the live CPU state before device accesses. A failed
 // block may therefore have observable partial effects and must never be retried.
-int execute_live(Api& api,const void* code,System& sys){
+int execute_live(Api& api,const void* code,System& sys,ProfileSample* sample){
+    auto begin=sample?ProfileClock::now():ProfileClock::time_point{};
     std::exception_ptr deferred;
-    Frame f{pack(sys.ctx),&sys.memory,&sys.ctx,&deferred};
+    Frame f{pack(sys.ctx),&sys.memory,&sys.ctx,&deferred,sample};
+    if(sample){sample->pack_ns=profile_ns(begin);begin=ProfileClock::now();}
     int status=api.execute(code,&f.state,read_bus,write_bus,cpu_service);
+    if(sample){sample->native_ns=profile_ns(begin);begin=ProfileClock::now();}
     // Device callbacks can request a normal stop (window closed, frame limit)
     // using non-std C++ exceptions. Preserve the original type, but rethrow
     // only after the native function and Rust ABI have returned.
@@ -125,6 +140,7 @@ int execute_live(Api& api,const void* code,System& sys){
     if(status!=0)return status;
     auto& ctx=sys.ctx;
     unpack(f.state,ctx);dream::fenv::apply(dream::fenv::from_fpscr(ctx.fpscr));
+    if(sample)sample->sync_ns=profile_ns(begin);
     // Native execution is over: these C++ hooks may throw NonLocalReturn safely.
     switch(f.state.action){
     case 0:return 0;

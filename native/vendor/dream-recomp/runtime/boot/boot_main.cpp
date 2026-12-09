@@ -1546,7 +1546,7 @@ int main(int argc, char** argv) {
     // remains bounded unless the caller explicitly requests a larger budget.
     size_t native_slice_limit=0;
     bool native_slice_limit_set=false;
-    bool diagnose_boot=false;
+    bool diagnose_boot=false,profile_native=false;
 #endif
     std::string config, report, sample_file, dump;
     std::filesystem::path state_dir="savestates";
@@ -1650,6 +1650,7 @@ int main(int argc, char** argv) {
             if(!n||n>1000000){std::fprintf(stderr,"--native-slices requires 1..1000000\n");return 2;}
             native_slice_limit=n;native_slice_limit_set=true;
         } else if(!std::strcmp(argv[i],"--diagnose-boot")) diagnose_boot=true;
+        else if(!std::strcmp(argv[i],"--profile-native")) profile_native=true;
         else
 #endif
         if (!std::strcmp(argv[i], "--disc") && i+1<argc) original_disc=argv[++i];
@@ -1788,6 +1789,7 @@ int main(int argc, char** argv) {
                       "  --native-slices N    diagnostic limit (1..1000000; headless default 256)\n"
                       "  --diagnose-boot      headless first-TA test, in-memory VMU, separate log\n"
                       "  --max-frames N / --max-seconds S / --stop-on-ta\n"
+                      "  --profile-native  sample native block host timings (opt-in)\n"
                       "  --report FILE  diagnostic report\n"
                       "  --vmu FILE     explicitly choose a memory card\n"
                       "Save states, legacy --config, interpreter and replay are unavailable.\n"
@@ -2864,6 +2866,7 @@ int main(int argc, char** argv) {
         size_t prepared=0,generated=0,reused=0,blocks=0,services=0,discoveries=0,slices=0,redirects=0;
         bool incomplete=false,in_slice=false;
         ray2dream::cranelift::MultiPlan::ExceptionStats irq;
+        ray2dream::cranelift::NativeProfile profile;
     } native_diag;
     std::string native_failure;
 #endif
@@ -2872,6 +2875,7 @@ int main(int argc, char** argv) {
         {
             using namespace ray2dream::cranelift;
             Api api(nullptr);
+            api.profile_enabled=profile_native;
             MultiPlan plan(api,true);
             // Capture counters before plan/Api destruction, including typed device stops.
             struct Collect {
@@ -2879,7 +2883,7 @@ int main(int argc, char** argv) {
                 ~Collect(){
                     d.prepared=plan.compilations();d.generated=api.pool_compilations();
                     d.reused=api.pool_hits();d.incomplete|=d.in_slice;
-                    d.irq=plan.exception_stats();
+                    d.irq=plan.exception_stats();d.profile=api.profile;
                 }
             } collect{native_diag,api,plan};
             const BootImage image{cfg.load_address,cfg.entry,bytes.size()/2};
@@ -3134,6 +3138,24 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(irq.max_work),irq.max_work_entry,
         static_cast<unsigned long long>(irq.max_cycles));
     text+=irq_summary;
+    if(profile_native){
+        const auto& p=native_diag.profile;const auto& s=p.totals;
+        char profile_summary[768];
+        std::snprintf(profile_summary,sizeof profile_summary,
+            "\n[Cranelift sampled host timings]\n"
+            "sample_interval=%llu block_lookup_attempts=%llu completed_samples=%llu\n"
+            "sample_lookup_signature_ns=%llu sample_pack_ns=%llu sample_native_inclusive_ns=%llu sample_sync_fenv_ns=%llu\n"
+            "sample_bus_calls=%llu sample_bus_inclusive_ns=%llu\n"
+            "compiler_calls=%llu compiler_total_ns=%llu\n",
+            static_cast<unsigned long long>(p.interval),static_cast<unsigned long long>(p.attempts),
+            static_cast<unsigned long long>(p.samples),static_cast<unsigned long long>(s.lookup_ns),
+            static_cast<unsigned long long>(s.pack_ns),static_cast<unsigned long long>(s.native_ns),
+            static_cast<unsigned long long>(s.sync_ns),static_cast<unsigned long long>(s.bus_calls),
+            static_cast<unsigned long long>(s.bus_ns),static_cast<unsigned long long>(p.compile_calls),
+            static_cast<unsigned long long>(p.compile_ns));
+        text+=profile_summary;
+        text+="Timing note: sampled bus time is included in native time; polling, BIOS and renderer work outside sampled blocks are not timed separately. Clock overhead is included.\n";
+    }
     text+=std::string("diagnostic_first_ta=")+(diagnose_boot?"1\n":"0\n");
     text+=std::string("volatile_vmu=")+((diagnose_boot||synthetic_ta)?"1\n":"0\n");
     if(!native_failure.empty())text+="native_failure="+native_failure+"\n";

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <exception>
 #include <iostream>
 #include <limits>
@@ -37,11 +38,32 @@ struct NativeState {
     uint32_t action=0,argument=0;
 };
 static_assert(sizeof(NativeState)==368 && offsetof(NativeState,cycles)==352 && offsetof(NativeState,action)==360);
+// Opt-in sampled host timings. No clock reads on the unprofiled path.
+using ProfileClock=std::chrono::steady_clock;
+inline uint64_t profile_ns(ProfileClock::time_point begin){
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        ProfileClock::now()-begin).count());
+}
+struct ProfileSample {
+    uint64_t lookup_ns=0,pack_ns=0,native_ns=0,sync_ns=0,bus_ns=0,bus_calls=0;
+};
+struct NativeProfile {
+    static constexpr uint64_t interval=4093;
+    uint64_t attempts=0,samples=0,compile_calls=0,compile_ns=0;
+    ProfileSample totals;
+    bool sample_next() noexcept{return (++attempts%interval)==1;}
+    void record(const ProfileSample& s) noexcept{
+        ++samples;totals.lookup_ns+=s.lookup_ns;totals.pack_ns+=s.pack_ns;
+        totals.native_ns+=s.native_ns;totals.sync_ns+=s.sync_ns;
+        totals.bus_ns+=s.bus_ns;totals.bus_calls+=s.bus_calls;
+    }
+};
 struct Frame {
     NativeState state;
     mem::DcMemory* bus=nullptr;
     sh4::Ctx* live=nullptr;
     std::exception_ptr* deferred=nullptr; // optional C++ exception storage, never passed to Rust
+    ProfileSample* profile=nullptr; // C++-only timing for a sampled block
 };
 static_assert(std::is_standard_layout_v<Frame> && offsetof(Frame,state)==0);
 struct DiscoveryEntry {
@@ -124,6 +146,8 @@ struct Api {
     // Pool owns only weak references. A plan owns its compiled code, and Api
     // must outlive all plans and returned handles (single runtime thread).
     std::shared_ptr<void> acquire(const std::vector<uint16_t>& words);
+    bool profile_enabled=false;
+    NativeProfile profile;
     size_t pool_compilations()const noexcept{return pool_compilations_;}
     size_t pool_hits()const noexcept{return pool_hits_;}
     Api(const Api&)=delete;
@@ -148,5 +172,5 @@ uint32_t read_bus(NativeState* s,uint32_t addr,uint32_t width) noexcept;
 void write_bus(NativeState* s,uint32_t addr,uint32_t width,uint32_t val) noexcept;
 void cpu_service(NativeState* s,uint32_t op,uint32_t n,uint32_t m) noexcept;
 // Returns 0 on normal completion, 10 on exception-handler return, otherwise failure.
-int execute_live(Api& api,const void* code,System& sys);
+int execute_live(Api& api,const void* code,System& sys,ProfileSample* sample=nullptr);
 } // namespace ray2dream::cranelift
